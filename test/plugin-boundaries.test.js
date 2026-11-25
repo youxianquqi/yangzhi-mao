@@ -38,9 +38,10 @@ test('hard boundaries cannot be hidden or overridden; service replacement must s
 
 test('web allowlist switches hot-register and dispose UI claims, preserving other settings', async t => {
     const { dataDir, pluginsDir } = await folders(t);
-    const replace = manifest('story-clues', { slots: ['thread-selector'], overrides: ['thread-selector'] });
+    const replace = manifest('story-clues', { slots: ['thread-selector'], overrides: ['thread-selector'], permissions: ['ui', 'hooks'] });
     await addPlugin(pluginsDir, replace, [
-        'export function apply(ctx) {',
+        'export function apply(ctx, config) {',
+        '  if (arguments.length !== 2 || config.kept !== "yes") throw new Error("Only ctx and config expected");',
         '  ctx.ui.registerSlot("thread-selector", { tag: "story-clues-selector", entry: "replacement.js" });',
         '  ctx.onDispose(() => {});',
         '}',

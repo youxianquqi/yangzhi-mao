@@ -5,15 +5,15 @@ import { join } from 'node:path';
 import { DEFAULT_PROVIDER, LIMITS } from './config.js';
 import { AppError, appError } from './errors.js';
 import { createArchiveStore, isStoredMessage, removeFiles, validRefs } from './history-archive.js';
-import { atomicJson, privateDirectory, readJson } from './private-json.js';
+import { atomicJson, fileVersion, privateDirectory, readJson, regularFile } from './private-json.js';
+import { isObject, isProviderId, isUuid } from './validate.js';
 
-const characterIdPattern = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
-const providerPattern = /^[a-z][a-z0-9-]{0,63}$/;
 const namespaceKeyPattern = /^[a-z0-9][a-z0-9_-]{0,95}$/;
 const recordExtension = '.json';
 const profileFields = ['name', 'description', 'greeting', 'updatedAt'];
 const coreFields = new Set(['id', 'provider', 'inactiveSessions', 'messages', 'archive', 'sessionId', 'revisionId', 'defaultThreadDeleted', ...profileFields]);
 const namespaceFileLimit = 64 * 1024;
+const ownerHintLimit = 4096;
 
 /** @typedef {{role: 'user'|'assistant', text: string}} Message */
 /** @typedef {import('./history-archive.js').ArchiveRef} ArchiveRef */
@@ -25,25 +25,37 @@ const namespaceFileLimit = 64 * 1024;
 /** @typedef {Conversation & {name: string, createdAt: string, updatedAt: string}} ThreadRecord */
 /** @typedef {{get: (roleId:string, threadId:string) => Promise<ThreadRecord>, list: (roleId:string) => Promise<ThreadRecord[]>, save: (roleId:string, thread:ThreadRecord, signal?:AbortSignal, changes?:ArchiveChanges) => Promise<ThreadRecord|void>, delete: (roleId:string, threadId:string) => Promise<void>, exists?: (threadId:string) => Promise<boolean>}} ThreadStore */
 /** @typedef {{get: (id: string) => Promise<CharacterRecord>, list: () => Promise<CharacterRecord[]>, save: (record: CharacterRecord, signal?: AbortSignal, changes?:ArchiveChanges) => Promise<CharacterRecord|void>, delete: (id: string) => Promise<void>}} CharacterStore */
+/** @typedef {Pick<CharacterRecord, 'id'|'name'|'updatedAt'>} CharacterSummary */
+/** @typedef {CharacterSummary & {defaultThreadDeleted?:boolean}} CharacterProjection */
+/** @typedef {Map<string,{version:string,record:CharacterProjection}>} CharacterProjections */
 /** @typedef {import('../types/json.js').JsonValue} JsonValue */
 /** @typedef {{get: (key:string) => Promise<unknown>, set: (key:string,value:JsonValue,signal?:AbortSignal) => Promise<void>, delete: (key:string) => Promise<void>}} NamespaceStore */
-/** @typedef {{characters: CharacterStore, threads?: ThreadStore, archive?: ArchiveReader, namespace: (pluginId: string) => NamespaceStore, readLegacyField: (id: string, field: string) => Promise<unknown>, hasTimeline?: (id: string) => Promise<boolean>}} StorageService */
+/** @typedef {{characters: CharacterStore, threads?: ThreadStore, archive?: ArchiveReader, namespace: (pluginId: string) => NamespaceStore, readLegacyField: (id: string, field: string) => Promise<unknown>, hasCharacter?: (id: string) => Promise<boolean>, hasTimeline?: (id: string) => Promise<boolean>}} StorageService */
+
+/** @type {WeakMap<CharacterStore,{original:CharacterStore['list'],run:()=>Promise<CharacterSummary[]>}>} */
+const summaryLists = new WeakMap();
+
+export { isProviderId } from './validate.js';
 
 /** @param {unknown} id @returns {string} Canonical UUID for filenames and locks. */
 export function normalizeCharacterId(id) {
-    if (typeof id !== 'string' || !characterIdPattern.test(id)) throw appError('CHARACTER_NOT_FOUND');
+    if (!isUuid(id)) throw appError('CHARACTER_NOT_FOUND');
     return id.toLowerCase();
 }
 
 /** @param {unknown} id @returns {string} Canonical thread UUID; unrelated role/thread combinations are rejected by storage. */
 export function normalizeThreadId(id) {
-    if (typeof id !== 'string' || !characterIdPattern.test(id)) throw appError('THREAD_NOT_FOUND');
+    if (!isUuid(id)) throw appError('THREAD_NOT_FOUND');
     return id.toLowerCase();
 }
 
-/** @param {unknown} value @returns {value is string} */
-export function isProviderId(value) {
-    return typeof value === 'string' && providerPattern.test(value) && !Object.hasOwn(Object.prototype, value);
+/** Uses the default store's private projection only while its original list method remains active.
+ * @param {CharacterStore} characters @returns {Promise<CharacterSummary[]>}
+ */
+export async function listCharacterSummaries(characters) {
+    const fast = summaryLists.get(characters);
+    if (fast && fast.original === characters.list) return fast.run();
+    return (await characters.list()).map(characterSummary);
 }
 
 /** @param {string} dataDir @returns {Promise<StorageService>} */
@@ -51,25 +63,38 @@ export async function createStorageService(dataDir) {
     const directory = join(dataDir, 'characters');
     await privateDirectory(directory);
     const archive = createArchiveStore(dataDir);
-    const threadStore = createThreadStore(dataDir, archive);
+    const threadStore = createThreadStore(dataDir, directory, archive);
+    /** @type {CharacterProjections} */
+    const projections = new Map();
+    /** @type {CharacterStore} */
+    const characters = {
+        get: id => readRecord(directory, id),
+        list: async () => Promise.all((await recordIds(directory)).map(id => readRecord(directory, id, true))),
+        save: async (record, signal, changes) => {
+            const id = normalizeCharacterId(record.id);
+            if (!isRecord(record, id) || !await directoryExists(directory)) throw appError('STORAGE_ERROR');
+            const saved = await archive.commit(id, id, recordPath(directory, id), record, signal, changes);
+            projections.delete(id);
+            return saved;
+        },
+        delete: async id => {
+            const key = normalizeCharacterId(id);
+            const previous = await readRecord(directory, key);
+            const obsolete = await archive.obsoleteShards(key, key, previous);
+            await deleteJson(recordPath(directory, key), true);
+            projections.delete(key);
+            await removeFiles(obsolete);
+        },
+    };
+    summaryLists.set(characters, { original: characters.list, async run() {
+        const ids = await recordIds(directory);
+        const listed = new Set(ids.map(id => id.toLowerCase()));
+        for (const id of projections.keys()) if (!listed.has(id)) projections.delete(id);
+        return (await Promise.all(ids.map(id => readProjection(directory, id, projections, true)))).map(characterSummary);
+    } });
     return {
         archive: { read: archive.read },
-        characters: {
-            get: id => readRecord(directory, id),
-            list: () => listRecords(directory),
-            save: async (record, signal, changes) => {
-                const id = normalizeCharacterId(record.id);
-                if (!isRecord(record, id)) throw appError('STORAGE_ERROR');
-                return archive.commit(id, id, recordPath(directory, id), record, signal, changes);
-            },
-            delete: async id => {
-                const key = normalizeCharacterId(id);
-                const previous = await readRecord(directory, key);
-                const obsolete = await archive.obsoleteShards(key, key, previous);
-                await deleteJson(recordPath(directory, key), true);
-                await removeFiles(obsolete);
-            },
-        },
+        characters,
         threads: threadStore,
         namespace: pluginId => createNamespace(dataDir, pluginId),
         readLegacyField: async (id, field) => {
@@ -79,14 +104,20 @@ export async function createStorageService(dataDir) {
             const record = await readRecord(directory, id);
             return Object.hasOwn(record, field) ? record[field] : undefined;
         },
-        hasTimeline: async id => {
-            if (typeof id !== 'string' || !characterIdPattern.test(id)) return false;
-            const key = id.toLowerCase();
+        hasCharacter: async id => {
             try {
-                const record = await readRecord(directory, key);
-                if (record) return true;
-            } catch {}
-            return threadStore?.exists ? await threadStore.exists(key) : false;
+                await readProjection(directory, id, projections);
+                return true;
+            } catch (cause) {
+                if (cause?.code === 'CHARACTER_NOT_FOUND') return false;
+                throw cause;
+            }
+        },
+        hasTimeline: async id => {
+            if (!isUuid(id)) return false;
+            // A missing or unreadable default-role record must not hide a valid extra thread.
+            const role = await readProjection(directory, id, projections).catch(() => undefined);
+            return role && !role.defaultThreadDeleted ? true : threadStore.exists(id);
         },
     };
 }
@@ -101,7 +132,7 @@ function isConversation(record) {
     const provider = record?.provider === undefined ? DEFAULT_PROVIDER : record.provider;
     return isProviderId(provider) && isSession(record)
         && (record.inactiveSessions === undefined || isInactiveSessions(record.inactiveSessions, provider))
-        && (record.revisionId === undefined || (typeof record.revisionId === 'string' && characterIdPattern.test(record.revisionId)));
+        && (record.revisionId === undefined || isUuid(record.revisionId));
 }
 
 function isSession(data) {
@@ -111,7 +142,7 @@ function isSession(data) {
 }
 
 function isInactiveSessions(sessions, provider) {
-    return sessions !== null && typeof sessions === 'object' && !Array.isArray(sessions)
+    return isObject(sessions)
         && Object.entries(sessions).every(([id, session]) => isProviderId(id) && id !== provider && isSession(session));
 }
 
@@ -119,10 +150,12 @@ function recordPath(directory, id) {
     return join(directory, id + recordExtension);
 }
 
-async function readRecord(directory, id) {
+/** @param {string} directory @param {string} id @param {boolean} [checkedDirectory] @param {(version:string)=>void} [observe] */
+async function readRecord(directory, id, checkedDirectory = false, observe) {
     const key = normalizeCharacterId(id);
     try {
-        const record = await readJson(recordPath(directory, key));
+        if (!checkedDirectory && !await directoryExists(directory)) throw appError('CHARACTER_NOT_FOUND');
+        const record = await readJson(recordPath(directory, key), undefined, observe);
         if (record === undefined) throw appError('CHARACTER_NOT_FOUND');
         if (!isRecord(record, key)) throw appError('STORAGE_ERROR');
         // Unrecognized archival fields are retained but never exposed by the role HTTP response.
@@ -132,20 +165,69 @@ async function readRecord(directory, id) {
     }
 }
 
-async function listRecords(directory) {
+/** @param {string} directory */
+async function recordIds(directory) {
     try {
+        if (!await directoryExists(directory)) throw appError('STORAGE_ERROR');
         const files = await readdir(directory);
-        const ids = files.filter(name => name.endsWith(recordExtension))
-            .map(name => name.slice(0, -recordExtension.length)).filter(name => characterIdPattern.test(name));
-        return await Promise.all(ids.map(id => readRecord(directory, id)));
+        return files.filter(name => name.endsWith(recordExtension))
+            .map(name => name.slice(0, -recordExtension.length)).filter(isUuid);
     } catch (cause) {
         throw cause instanceof AppError ? cause : appError('STORAGE_ERROR', { cause });
     }
 }
 
-/** @param {string} dataDir @param {ReturnType<typeof createArchiveStore>} archive @returns {ThreadStore} */
-function createThreadStore(dataDir, archive) {
+/** @param {CharacterSummary} record @returns {CharacterSummary} */
+function characterSummary({ id, name, updatedAt }) { return { id, name, updatedAt }; }
+
+/** The index caches a projection of a validated file, never a source of truth. A path must still
+ * be a regular file with the same stable version, including on metadata-only reads.
+ * @param {string} directory @param {string} id @param {CharacterProjections} projections
+ * @param {boolean} [checkedDirectory] @returns {Promise<CharacterProjection>}
+ */
+async function readProjection(directory, id, projections, checkedDirectory = false) {
+    const key = normalizeCharacterId(id);
+    try {
+        if (!checkedDirectory && !await directoryExists(directory)) throw appError('CHARACTER_NOT_FOUND');
+        const cached = projections.get(key);
+        if (cached) {
+            const stat = await regularFile(recordPath(directory, key));
+            if (!stat) throw appError('CHARACTER_NOT_FOUND');
+            if (fileVersion(stat) === cached.version) return cached.record;
+            projections.delete(key);
+        }
+        let version;
+        const record = await readRecord(directory, key, true, value => { version = value; });
+        const projection = { ...characterSummary(record), defaultThreadDeleted: record.defaultThreadDeleted };
+        if (version) projections.set(key, { version, record: projection });
+        return projection;
+    } catch (cause) {
+        throw cause instanceof AppError ? cause : appError('STORAGE_ERROR', { cause });
+    }
+}
+
+/** @param {string} directory */
+async function directoryExists(directory) {
+    try {
+        if (!(await lstat(directory)).isDirectory()) throw appError('STORAGE_ERROR');
+        return true;
+    } catch (cause) {
+        if (cause?.code === 'ENOENT') return false;
+        throw cause instanceof AppError ? cause : appError('STORAGE_ERROR', { cause });
+    }
+}
+
+/** @param {string} dataDir @param {string} rolesDirectory @param {ReturnType<typeof createArchiveStore>} archive @returns {ThreadStore} */
+function createThreadStore(dataDir, rolesDirectory, archive) {
     const base = join(dataDir, 'threads');
+    /** @type {Map<string,string>} */
+    const owners = new Map();
+
+    /** @param {string} threadId @param {string} roleId */
+    function rememberOwner(threadId, roleId) {
+        if (!owners.has(threadId) && owners.size >= ownerHintLimit) owners.delete(owners.keys().next().value);
+        owners.set(threadId, roleId);
+    }
 
     /** @param {string} roleId @param {boolean} [create] */
     async function directoryFor(roleId, create = false) {
@@ -155,13 +237,7 @@ function createThreadStore(dataDir, archive) {
             await privateDirectory(directory);
             return directory;
         }
-        try {
-            if (!(await lstat(base)).isDirectory() || !(await lstat(directory)).isDirectory()) throw appError('STORAGE_ERROR');
-            return directory;
-        } catch (cause) {
-            if (cause?.code === 'ENOENT') return undefined;
-            throw cause instanceof AppError ? cause : appError('STORAGE_ERROR', { cause });
-        }
+        return await directoryExists(base) && await directoryExists(directory) ? directory : undefined;
     }
 
     /** @param {string} directory @param {string} key @returns {Promise<ThreadRecord|undefined>} */
@@ -182,6 +258,7 @@ function createThreadStore(dataDir, archive) {
             const directory = await directoryFor(roleId);
             const record = directory && await get(directory, key);
             if (!record) throw appError('THREAD_NOT_FOUND');
+            rememberOwner(key, normalizeCharacterId(roleId));
             return record;
         },
         list: async roleId => {
@@ -191,9 +268,12 @@ function createThreadStore(dataDir, archive) {
                 const files = await readdir(directory);
                 const ids = files.filter(name => name.endsWith(recordExtension))
                     .map(name => name.slice(0, -recordExtension.length))
-                    .filter(id => characterIdPattern.test(id) && id !== roleId);
+                    .filter(id => isUuid(id) && id !== roleId);
                 // A thread may be deleted between readdir and read by another process.
-                return (await Promise.all(ids.map(id => get(directory, id)))).filter(Boolean);
+                const threads = (await Promise.all(ids.map(id => get(directory, id)))).filter(Boolean);
+                const owner = normalizeCharacterId(roleId);
+                for (const thread of threads) rememberOwner(thread.id, owner);
+                return threads;
             } catch (cause) {
                 if (cause?.code === 'ENOENT') return [];
                 throw cause instanceof AppError ? cause : appError('STORAGE_ERROR', { cause });
@@ -203,7 +283,10 @@ function createThreadStore(dataDir, archive) {
             const key = extraThreadId(roleId, record.id);
             if (!isThread(record, key)) throw appError('STORAGE_ERROR');
             const directory = await directoryFor(roleId, true);
-            return archive.commit(normalizeCharacterId(roleId), key, recordPath(directory, key), record, signal, changes);
+            const owner = normalizeCharacterId(roleId);
+            const saved = await archive.commit(owner, key, recordPath(directory, key), record, signal, changes);
+            rememberOwner(key, owner);
+            return saved;
         },
         delete: async (roleId, threadId) => {
             const key = extraThreadId(roleId, threadId);
@@ -212,22 +295,33 @@ function createThreadStore(dataDir, archive) {
             const previous = await get(directory, key);
             const obsolete = await archive.obsoleteShards(normalizeCharacterId(roleId), key, previous);
             await deleteJson(recordPath(directory, key), true, 'THREAD_NOT_FOUND');
+            owners.delete(key);
             await removeFiles(obsolete);
         },
         exists: async threadId => {
-            if (typeof threadId !== 'string' || !characterIdPattern.test(threadId)) return false;
+            if (!isUuid(threadId)) return false;
             const key = threadId.toLowerCase();
+
+            /** @param {string} roleId */
+            async function isPresent(roleId) {
+                if (key === roleId.toLowerCase()) return false;
+                const directory = join(base, roleId);
+                try {
+                    return await directoryExists(directory) && Boolean(await regularFile(recordPath(directory, key)))
+                        && Boolean(await regularFile(recordPath(rolesDirectory, roleId)));
+                } catch { return false; }
+            }
+
             try {
-                const roles = await readdir(base);
-                for (const roleId of roles) {
-                    if (!characterIdPattern.test(roleId)) continue;
-                    try {
-                        const stat = await lstat(join(base, roleId, key + recordExtension));
-                        if (stat.isFile()) {
-                            const charStat = await lstat(join(dataDir, 'characters', roleId + recordExtension));
-                            if (charStat.isFile()) return true;
-                        }
-                    } catch {}
+                if (!await directoryExists(base) || !await directoryExists(rolesDirectory)) return false;
+                const hint = owners.get(key);
+                if (hint && await isPresent(hint)) return true;
+                owners.delete(key);
+                // A hint can be invalidated by an external move; misses never skip this scan.
+                for (const roleId of await readdir(base)) {
+                    if (!isUuid(roleId) || !await isPresent(roleId)) continue;
+                    rememberOwner(key, roleId);
+                    return true;
                 }
                 return false;
             } catch {

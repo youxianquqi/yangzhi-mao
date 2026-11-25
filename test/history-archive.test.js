@@ -131,7 +131,7 @@ test('主档提交失败时移除已暂存的孤立分片', async t => {
 });
 
 async function setup(t, run) {
-    const dataDir = await temporary(t);
+    const dataDir = await mkdtemp(join(tmpdir(), 'write-history-archive-'));
     const storage = await createStorageService(dataDir);
     const read = storage.archive.read;
     let callback;
@@ -144,7 +144,12 @@ async function setup(t, run) {
     const { app, kernel } = await createRuntime({ dataDir, agent: run, storage, logger: { error() {} } });
     const server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
-    t.after(() => new Promise(resolve => server.close(resolve)));
+    t.after(async () => {
+        server.closeAllConnections();
+        await new Promise(resolve => server.close(resolve));
+        await kernel.dispose();
+        await rm(dataDir, { recursive: true, force: true });
+    });
     function fetchLocal(path, method = 'GET', body) {
         return fetch('http://127.0.0.1:' + server.address().port + path, {
             method, signal: AbortSignal.timeout(5000),

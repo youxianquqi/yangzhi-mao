@@ -29,7 +29,7 @@ export function createOnboarding(read, write) {
 }
 
 /**
- * @param {() => void} openSettings
+ * @param {(tab?:'model'|'plugins', options?:{fromOnboarding?:boolean}) => void} openSettings
  * @param {Parameters<typeof createOnboarding>[0]} read
  * @param {Parameters<typeof createOnboarding>[1]} write
  */
@@ -37,19 +37,46 @@ export function bindGettingStarted(openSettings, read, write) {
     const welcome = node('model-welcome');
     const help = /** @type {HTMLDialogElement} */ (node('help-dialog'));
     const onboarding = createOnboarding(read, write);
+    /** @type {HTMLElement|null} */
+    let helpOpener = null;
+    let skipHelpRestore = false;
 
-    node('welcome-settings').addEventListener('click', openSettings);
+    node('welcome-settings').addEventListener('click', () => openSettings('model', { fromOnboarding: true }));
     node('skip-welcome').addEventListener('click', () => {
         onboarding.skip();
         welcome.hidden = true;
         node('open-settings').focus();
     });
-    node('open-help').addEventListener('click', () => help.showModal());
-    node('close-help').addEventListener('click', () => help.close());
-    node('help-settings').addEventListener('click', () => {
-        help.close();
-        openSettings();
+    node('open-help').addEventListener('click', () => {
+        helpOpener = document.activeElement instanceof HTMLElement ? document.activeElement : node('open-help');
+        skipHelpRestore = false;
+        help.showModal();
     });
+    node('close-help').addEventListener('click', () => help.close());
+    help.addEventListener('close', () => {
+        const target = helpOpener;
+        helpOpener = null;
+        if (skipHelpRestore) {
+            skipHelpRestore = false;
+            return;
+        }
+        const fallback = node('open-help');
+        const next = target && target.isConnected && !target.closest('[hidden]') ? target : fallback;
+        next.focus({ preventScroll: true });
+    });
+    node('help-settings').addEventListener('click', () => {
+        skipHelpRestore = true;
+        help.close();
+        openSettings('model');
+    });
+    const helpPlugins = document.getElementById('help-plugins');
+    if (helpPlugins) {
+        helpPlugins.addEventListener('click', () => {
+            skipHelpRestore = true;
+            help.close();
+            openSettings('plugins');
+        });
+    }
 
     return {
         /** @param {unknown} modelAvailable */

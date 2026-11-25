@@ -90,6 +90,13 @@ test('本地页面与健康检查可用，错误携带请求 ID，拒绝跨站�
     assertError(crossSite, 403);
     assert.equal(crossSite.headers.get('access-control-allow-origin'), null);
 
+    const portlessOrigin = await app.request('/api/characters', { headers: { Origin: 'http://127.0.0.1' } });
+    assert.equal(portlessOrigin.status, 200);
+
+    const cssPortless = await fetch(app.origin + '/styles.css', { headers: { Origin: 'http://127.0.0.1' } });
+    assert.equal(cssPortless.status, 200);
+    assert.match(cssPortless.headers.get('content-type'), /text\/css/);
+
     const missing = await app.request('/api/characters/not-an-id');
     assertError(missing, 404, 'CHARACTER_NOT_FOUND');
 });

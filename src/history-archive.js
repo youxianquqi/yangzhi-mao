@@ -6,9 +6,7 @@ import { join } from 'node:path';
 import { LIMITS } from './config.js';
 import { AppError, appError } from './errors.js';
 import { atomicJson, privateDirectory, readJson } from './private-json.js';
-
-const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/;
-const providerId = /^[a-z][a-z0-9-]{0,63}$/;
+import { isProviderId, isUuid } from './validate.js';
 
 /** @typedef {import('./storage.js').Message} Message */
 /** @typedef {import('./storage.js').AgentSession} AgentSession */
@@ -24,12 +22,17 @@ export function validRefs(refs) {
     const seen = new Set();
     let previous = 0;
     for (const ref of refs) {
-        if (!ref || typeof ref.id !== 'string' || !uuid.test(ref.id) || seen.has(ref.id)
+        if (!ref || !isArchiveUuid(ref.id) || seen.has(ref.id)
             || !Number.isSafeInteger(ref.end) || ref.end <= previous || ref.end - previous > LIMITS.historyShardMessages) return false;
         seen.add(ref.id);
         previous = ref.end;
     }
     return true;
+}
+
+/** Shard paths use lowercase UUIDs even when a public route accepts uppercase. @param {unknown} value */
+function isArchiveUuid(value) {
+    return isUuid(value) && value === value.toLowerCase();
 }
 
 /** @param {unknown} message @returns {message is Message} */
@@ -102,7 +105,7 @@ export function createArchiveStore(dataDir) {
 
     /** @param {ArchiveScope} scope @returns {string[]} */
     function directories({ roleId, threadId, provider }) {
-        if (!uuid.test(roleId) || !uuid.test(threadId) || !providerId.test(provider)) throw appError('STORAGE_ERROR');
+        if (!isArchiveUuid(roleId) || !isArchiveUuid(threadId) || !isProviderId(provider)) throw appError('STORAGE_ERROR');
         const role = join(root, roleId);
         const thread = join(role, threadId);
         return [root, role, thread, join(thread, provider)];
@@ -110,7 +113,7 @@ export function createArchiveStore(dataDir) {
 
     /** @type {ArchiveReader['read']} */
     async function read(scope, id, count) {
-        if (!uuid.test(id) || !Number.isInteger(count) || count < 1 || count > LIMITS.historyShardMessages) throw appError('STORAGE_ERROR');
+        if (!isArchiveUuid(id) || !Number.isInteger(count) || count < 1 || count > LIMITS.historyShardMessages) throw appError('STORAGE_ERROR');
         const dirs = directories(scope);
         try {
             for (const directory of dirs) {
@@ -200,7 +203,7 @@ export function createArchiveStore(dataDir) {
         const retained = next ? sessions(next) : new Map();
         const paths = [];
         for (const [provider, session] of sessions(previous)) {
-            if (!session.archive?.length || !validRefs(session.archive) || typeof provider !== 'string' || !providerId.test(provider)) continue;
+            if (!session.archive?.length || !validRefs(session.archive) || !isProviderId(provider)) continue;
             const keep = new Set(retained.get(provider)?.archive?.map(ref => ref.id));
             const dirs = directories({ roleId, threadId, provider });
             try {

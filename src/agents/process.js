@@ -5,6 +5,9 @@ import { execFile, spawn } from 'node:child_process';
 import { isAbsolute, join } from 'node:path';
 import { LIMITS } from '../config.js';
 import { appError } from '../errors.js';
+import { isObject as isJsonlObject } from '../validate.js';
+
+export { isJsonlObject };
 
 const WINDOWS = process.platform === 'win32';
 const TASKKILL_TIMEOUT_MS = 10_000;
@@ -43,11 +46,6 @@ export async function runJsonlProcess(request) {
         return { error: error instanceof Error ? error : new Error('Unable to start CLI'), stderr: '' };
     }
     return monitorProcess(child, request);
-}
-
-/** @param {unknown} value @returns {value is JsonlEvent} */
-export function isJsonlObject(value) {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 /** @param {AgentChild} child @param {JsonlProcessRequest} request @returns {Promise<ProcessResult>} */

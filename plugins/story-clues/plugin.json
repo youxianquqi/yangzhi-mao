@@ -4,5 +4,5 @@
   "version": "1.0.0",
   "entry": "index.js",
   "slots": ["sidebar"],
-  "permissions": ["storage", "migrate", "routes", "ui", "hooks"]
+  "permissions": ["storage", "migrate", "catalog", "routes", "ui", "hooks"]
 }

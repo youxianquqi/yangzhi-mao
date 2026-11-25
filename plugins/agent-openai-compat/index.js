@@ -1,4 +1,5 @@
 // Opt-in HTTP Agent for user-selected endpoints, distinct from the official presets.
+import { isObject } from '../../src/validate.js';
 import {
     createOpenAIService, normalizeOpenAIBaseUrl, normalizeOpenAIModel, normalizeOpenAIToken, OPENAI_TIMEOUT_MS,
 } from '../../src/agents/openai-compat.js';
@@ -30,9 +31,4 @@ function optionalToken(envName) {
     const value = normalizeOpenAIToken(process.env[envName]);
     if (!value) throw new Error('模型密钥环境变量缺失或格式无效。');
     return value;
-}
-
-/** @param {unknown} value @returns {value is Record<string, unknown>} */
-function isObject(value) {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

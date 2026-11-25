@@ -1,5 +1,6 @@
 // Bounded OpenAI Chat Completions SSE decoder; excludes thought and tool events.
 // Valid completion requires both finish_reason=stop and the [DONE] event.
+import { isObject } from '../validate.js';
 import { LIMITS } from '../config.js';
 import { appError } from '../errors.js';
 
@@ -7,7 +8,8 @@ const responseLimitBytes = 4 * 1024 * 1024;
 const eventLimitChars = 512 * 1024;
 const eventStreamType = 'text/event-stream';
 
-/** @typedef {{buffer: string, event: string, data: string[], dataChars: number, skipLF: boolean, reply: string, stopped: boolean, probe: boolean}} StreamState */
+/** @typedef {{reply:string,promptTokens?:number}} CompletionResult */
+/** @typedef {CompletionResult & {buffer:string,event:string,data:string[],dataChars:number,skipLF:boolean,stopped:boolean,probe:boolean}} StreamState */
 
 /**
  * @param {Response} response
@@ -16,6 +18,15 @@ const eventStreamType = 'text/event-stream';
  * @returns {Promise<string>}
  */
 export async function readCompletion(response, onDelta, probe = false) {
+    return (await readCompletionResult(response, onDelta, probe)).reply;
+}
+
+/**
+ * Like readCompletion, but exposes verified provider telemetry after a complete reply.
+ * @param {Response} response @param {(text:string)=>void} [onDelta] @param {boolean} [probe]
+ * @returns {Promise<CompletionResult>}
+ */
+export async function readCompletionResult(response, onDelta, probe = false) {
     const body = response.body;
     if (!response.ok || !body || response.headers.get('Content-Type')?.split(';')[0].trim().toLowerCase() !== eventStreamType) {
         void body?.cancel().catch(() => {});
@@ -35,7 +46,9 @@ export async function readCompletion(response, onDelta, probe = false) {
             const { value, done } = await reader.read();
             bytes += value?.byteLength ?? 0;
             if (bytes > responseLimitBytes) throw appError('AGENT_OUTPUT_TOO_LARGE');
-            if (consume(state, decode(decoder, value, !done), onDelta)) return state.reply;
+            if (consume(state, decode(decoder, value, !done), onDelta)) {
+                return { reply: state.reply, ...(state.promptTokens === undefined ? {} : { promptTokens: state.promptTokens }) };
+            }
             if (done) throw incomplete();
         }
     } finally {
@@ -125,6 +138,8 @@ function receive(state, raw, onDelta) {
     if (payload.error != null) throw appError('AGENT_UNAVAILABLE');
     const choices = payload.choices;
     if (!Array.isArray(choices)) throw appError('AGENT_PROTOCOL');
+    const promptTokens = isObject(payload.usage) ? payload.usage.prompt_tokens : undefined;
+    if (typeof promptTokens === 'number' && Number.isSafeInteger(promptTokens) && promptTokens > 0) state.promptTokens = promptTokens;
     // Heartbeat and usage events carry no choice and never advance completion.
     if (choices.length === 0) return false;
     if (choices.length !== 1 || state.stopped) throw appError('AGENT_PROTOCOL');
@@ -165,9 +180,4 @@ function parsePayload(raw) {
 
 function incomplete() {
     return appError('AGENT_INCOMPLETE', { message: '模型未完整结束文本回复，未保存本轮。' });
-}
-
-/** @param {unknown} value @returns {value is Record<string, unknown>} */
-function isObject(value) {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

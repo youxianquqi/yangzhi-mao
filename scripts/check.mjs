@@ -5,12 +5,13 @@ import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const ignoredDirs = new Set(['node_modules', 'data']);
+const generatedDesktop = new Set([join(root, 'apps', 'desktop', 'bundle'), join(root, 'apps', 'desktop', 'src-tauri', 'target')]);
 
 function scriptsIn(dir) {
     return readdirSync(dir, { withFileTypes: true }).flatMap(entry => {
         if (entry.name.startsWith('.') || entry.isSymbolicLink()) return [];
         const path = join(dir, entry.name);
-        if (entry.isDirectory()) return ignoredDirs.has(entry.name) ? [] : scriptsIn(path);
+        if (entry.isDirectory()) return ignoredDirs.has(entry.name) || generatedDesktop.has(path) ? [] : scriptsIn(path);
         return entry.isFile() && /\.[cm]?js$/.test(entry.name) ? [path] : [];
     });
 }

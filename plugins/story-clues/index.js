@@ -1,5 +1,6 @@
 // Notes are scoped to a timeline. The original role-level data belongs to its default timeline.
 import { appError } from '../../src/errors.js';
+import { isObject } from '../../src/validate.js';
 
 /** @typedef {import('../../src/kernel.js').PluginContext} PluginContext */
 /** @typedef {{clues: string[], summary: string}} Notes */
@@ -11,9 +12,12 @@ export function apply(ctx, _config) {
 
     /** @param {string} id @returns {Promise<Notes>} */
     async function readRoleNotes(id) {
-        const legacy = await ctx.migration.readCharacterField(id, 'notes');
         const saved = await notes.get(id);
-        if (saved !== undefined) return normalizeNotes(saved, 'STORAGE_ERROR');
+        if (saved !== undefined) {
+            if (!await ctx.catalog.hasCharacter(id)) throw appError('CHARACTER_NOT_FOUND');
+            return normalizeNotes(saved, 'STORAGE_ERROR');
+        }
+        const legacy = await ctx.migration.readCharacterField(id, 'notes');
         try {
             return legacy === undefined ? emptyNotes() : normalizeNotes(legacy);
         } catch {
@@ -31,7 +35,7 @@ export function apply(ctx, _config) {
     ctx.routes.register('GET', 'notes', ({ id }) => readRoleNotes(id));
     ctx.routes.register('PUT', 'notes', async ({ id, body, signal }) => {
         const value = normalizeNotes(body);
-        await ctx.migration.readCharacterField(id, 'notes'); // Validate that this local role still exists.
+        if (!await ctx.catalog.hasCharacter(id)) throw appError('CHARACTER_NOT_FOUND');
         signal.throwIfAborted();
         await notes.set(id, value, signal);
         return value;
@@ -39,8 +43,7 @@ export function apply(ctx, _config) {
     ctx.routes.register('GET', 'thread-notes', ({ id }) => readThreadNotes(id));
     ctx.routes.register('PUT', 'thread-notes', async ({ id, body, signal }) => {
         const value = normalizeNotes(body);
-        const exists = await ctx.migration.hasTimeline(id);
-        if (!exists) throw appError('THREAD_NOT_FOUND');
+        if (!await ctx.catalog.hasTimeline(id)) throw appError('THREAD_NOT_FOUND');
         signal.throwIfAborted();
         await notes.set('thread-' + id, value, signal);
         return value;
@@ -52,7 +55,13 @@ export function apply(ctx, _config) {
         signal?.throwIfAborted();
         if (value.clues.length || value.summary) return value;
     });
-    // Owned hooks, routes and descriptors are revoked automatically; durable notes are not deleted.
+    ctx.on('onThreadMutated', async ({ kind, characterId, threadId }) => {
+        // Notes are authored independently of message history; only removal clears their scope.
+        if (kind !== 'delete-thread' && kind !== 'delete-character') return;
+        await notes.delete('thread-' + threadId);
+        // The legacy role route remains usable even after deleting its default timeline.
+        if (kind === 'delete-character') await notes.delete(characterId);
+    });
 }
 
 /** @returns {Notes} */
@@ -62,15 +71,13 @@ function emptyNotes() {
 
 /** @param {unknown} value @param {'INVALID_INPUT'|'STORAGE_ERROR'} [code] @returns {Notes} */
 function normalizeNotes(value, code = 'INVALID_INPUT') {
-    const notes = /** @type {{clues?: unknown, summary?: unknown}|null} */ (value);
-    if (!notes || typeof notes !== 'object' || Array.isArray(notes)
-        || Object.keys(notes).some(key => key !== 'clues' && key !== 'summary')
-        || !Array.isArray(notes.clues) || notes.clues.length > limits.maxClues || typeof notes.summary !== 'string') {
+    if (!isObject(value) || Object.keys(value).some(key => key !== 'clues' && key !== 'summary')
+        || !Array.isArray(value.clues) || value.clues.length > limits.maxClues || typeof value.summary !== 'string') {
         throw appError(code, { message: '笔记需要 summary 文本和 clues 数组（最多 24 条）。' });
     }
-    const summary = notes.summary.trim();
+    const summary = value.summary.trim();
     if (summary.length > limits.maxSummaryLength) throw appError(code, { message: '摘要最多 2000 个字符。' });
-    const clues = notes.clues.map(clue => {
+    const clues = value.clues.map(clue => {
         const text = typeof clue === 'string' ? clue.trim() : '';
         if (!text || text.length > limits.maxClueLength || /[\r\n]/.test(text)) {
             throw appError(code, { message: '每条线索必须是非空的单行文本（最多 240 个字符）。' });

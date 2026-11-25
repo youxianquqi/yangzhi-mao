@@ -1,5 +1,6 @@
 // Opt-in CLI Agent registration. Unload cancels any turn still using this adapter.
 // CLI settings only affect a spawned shell-free Antigravity process, not its global policy.
+import { isObject } from '../../src/validate.js';
 import { extname, isAbsolute } from 'node:path';
 import { createAgyAdapter, DEFAULT_AGY_TIMEOUT_MS } from './agy.js';
 
@@ -39,9 +40,4 @@ function timeout(value) {
         throw new Error('AGY_TIMEOUT_MS 或 timeoutMs 必须是 1000–600000 的整数。');
     }
     return parsed;
-}
-
-/** @param {unknown} value @returns {value is Record<string, unknown>} */
-function isObject(value) {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

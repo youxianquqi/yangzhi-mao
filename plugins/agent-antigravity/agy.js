@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { LIMITS } from '../../src/config.js';
 import { AppError, appError } from '../../src/errors.js';
+import { isUuid as validId } from '../../src/validate.js';
 import { isJsonlObject, runJsonlProcess } from '../../src/agents/process.js';
 
 /** @typedef {import('../../src/agents/adapter.js').AgentRequest} AgentRequest */
@@ -26,7 +27,6 @@ const AGY_ERRORS = {
     AGY_POLICY: 'Antigravity CLI 未确认严格工具权限，这轮回复未保存。请检查 CLI 版本。',
 };
 
-const conversationId = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 const restrictedSettings = JSON.stringify({
     toolPermission: 'strict',
     agentMode: '',
@@ -104,9 +104,17 @@ function findCommand() {
 }
 
 function findAgy() {
-    if (process.platform !== 'win32') return 'agy';
-    const local = process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe');
-    return local && existsSync(local) ? local : 'agy.exe';
+    const home = process.env.USERPROFILE || process.env.HOME;
+    const candidates = [
+        process.env.LOCALAPPDATA && join(process.env.LOCALAPPDATA, 'agy', 'bin', 'agy.exe'),
+        home && join(home, '.gemini', 'bin', process.platform === 'win32' ? 'agy.exe' : 'agy'),
+        home && join(home, '.gemini', 'antigravity', 'bin', process.platform === 'win32' ? 'agy.exe' : 'agy'),
+        home && join(home, '.local', 'bin', 'agy'),
+    ];
+    for (const candidate of candidates) {
+        if (candidate && existsSync(candidate)) return candidate;
+    }
+    return process.platform === 'win32' ? 'agy.exe' : 'agy';
 }
 
 /** @param {AgentRequest} input */
@@ -145,10 +153,6 @@ function applyEvent(turn, event, expectedId, onDelta) {
     emitDelta(turn, delta, onDelta);
 }
 
-/** @param {unknown} value @returns {value is string} */
-function validId(value) {
-    return typeof value === 'string' && conversationId.test(value);
-}
 
 /** @param {unknown} value @param {string|null} expectedId */
 function assertId(value, expectedId) {

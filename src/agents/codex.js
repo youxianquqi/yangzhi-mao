@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { DEFAULT_CODEX_TIMEOUT_MS, LIMITS } from '../config.js';
 import { appError } from '../errors.js';
+import { isUuid } from '../validate.js';
 import { isJsonlObject, runJsonlProcess } from './process.js';
 
 /** @typedef {import('./adapter.js').AgentRequest} AgentRequest */
@@ -19,7 +20,7 @@ import { isJsonlObject, runJsonlProcess } from './process.js';
 /** @typedef {import('./process.js').JsonlEvent} JsonlEvent */
 /** @typedef {import('../errors.js').ErrorCode} ErrorCode */
 
-const THREAD_ID = /^(?:[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}|thr_[\da-z_-]+)$/i;
+const LEGACY_THREAD_ID = /^thr_[\da-z_-]+$/i;
 const SECURITY_ARGS = [
     '--sandbox', 'read-only', '--ask-for-approval', 'never',
     '--disable', 'shell_tool', '--disable', 'apps', '--disable', 'hooks',
@@ -113,7 +114,7 @@ function buildPrompt({ character, message, context, history, sessionId }) {
 
 /** @param {unknown} value @returns {value is string} */
 function validThreadId(value) {
-    return typeof value === 'string' && THREAD_ID.test(value);
+    return isUuid(value) || (typeof value === 'string' && LEGACY_THREAD_ID.test(value));
 }
 
 /** @param {TurnState} state @param {JsonlEvent} event @param {string|null} expectedId @param {(text: string) => void} [onDelta] */

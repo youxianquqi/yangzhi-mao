@@ -1,24 +1,26 @@
 // Only the on-disk allowlist can enable code. The web UI can change settings for
 // fixed, shipped IDs and disable existing entries; it never adds custom paths.
-import { lstat, open, realpath } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import { dirname, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { createCharacterLock } from './character-lock.js';
 import { AppError, appError } from './errors.js';
-import { bounded, diagnose, isPluginId, parsePluginManifest, verifiedPluginFile } from './kernel.js';
-import { atomicJson } from './private-json.js';
+import { bounded, diagnose } from './kernel.js';
+import { parsePluginManifest, verifiedPluginFile } from './plugin-manifest.js';
+import { atomicJson, readJson } from './private-json.js';
+import { isObject, isPluginId } from './validate.js';
 
 const allowlistName = 'plugins.json';
 const manifestName = 'plugin.json';
 const maximumBytes = 64 * 1024;
 const loadTimeoutMs = 10_000;
 const maxEntries = 32;
-const builtins = ['story-clues', 'persona-guard', 'card-importer', 'agent-openai-compat', 'agent-antigravity'];
+const builtins = ['story-clues', 'persona-guard', 'card-importer', 'agent-codex', 'agent-openai-compat', 'agent-antigravity', 'memory-v1'];
 const settingsId = '00000000-0000-0000-0000-000000000001';
 
 /** @typedef {import('./kernel.js').Kernel} Kernel */
 /** @typedef {import('./kernel.js').PluginLog} PluginLog */
-/** @typedef {import('./kernel.js').PluginManifest} PluginManifest */
+/** @typedef {import('./plugin-manifest.js').PluginManifest} PluginManifest */
 /** @typedef {{dataDir:string,pluginsDir:string,log?:PluginLog,safeMode?:boolean}} PluginOptions */
 /** @typedef {Record<string,unknown> & {plugins:Record<string,unknown>}} Allowlist */
 /** @typedef {'active'|'disabled'|'safe-mode'|'failed'} PluginState */
@@ -30,12 +32,15 @@ const settingsId = '00000000-0000-0000-0000-000000000001';
  * @param {Kernel} kernel @param {PluginOptions} options
  */
 export function createPluginManager(kernel, { dataDir, pluginsDir, log = () => {}, safeMode = process.env.SAFE_MODE === '1' }) {
+    /** @type {ReturnType<typeof createCharacterLock>|undefined} */
+    let settingsLock;
+
     async function load() {
         if (safeMode) return;
         let data;
         try { data = await readAllowlist(dataDir); }
-        catch {
-            diagnose(log, 'allowlist', 'INVALID_ALLOWLIST');
+        catch (error) {
+            diagnose(log, 'allowlist', 'INVALID_ALLOWLIST', undefined, error);
             return;
         }
         const enabled = Object.entries(data.plugins).flatMap(([id, settings]) => {
@@ -65,7 +70,11 @@ export function createPluginManager(kernel, { dataDir, pluginsDir, log = () => {
     async function setEnabled(id, enabled) {
         if (!isPluginId(id) || (enabled === true && !builtins.includes(id))) throw appError('ROUTE_NOT_FOUND');
         if (typeof enabled !== 'boolean') throw appError('INVALID_INPUT');
-        const lock = await createCharacterLock(dataDir);
+        // Reads do not create lock directories; a failed write-side init can be retried.
+        const lock = await (settingsLock ??= createCharacterLock(dataDir).catch(error => {
+            settingsLock = undefined;
+            throw error;
+        }));
         const release = await lock.acquire(settingsId);
         try {
             const data = await readAllowlist(dataDir);
@@ -117,8 +126,8 @@ export function createPluginManager(kernel, { dataDir, pluginsDir, log = () => {
             const module = await bounded(() => import(entry), [], loadTimeoutMs);
             if (typeof module.apply !== 'function') throw new Error('Missing apply function');
             await kernel.register(manifest, module.apply, config, directory);
-        } catch {
-            diagnose(log, 'load', 'PLUGIN_LOAD_FAILED', id);
+        } catch (error) {
+            diagnose(log, 'load', 'PLUGIN_LOAD_FAILED', id, error);
         }
     }
 
@@ -130,11 +139,20 @@ export async function loadEnabledPlugins(kernel, options) {
     await createPluginManager(kernel, options).load();
 }
 
+/** Reads the explicit allowlist without loading executable plugin code. @param {string} dataDir @param {string} id */
+export async function enabledPluginConfig(dataDir, id) {
+    if (!isPluginId(id)) throw appError('INVALID_INPUT');
+    const { plugins } = await readAllowlist(dataDir);
+    const settings = Object.hasOwn(plugins, id) ? plugins[id] : undefined;
+    return isEnabled(settings) ? (isObject(settings.config) ? settings.config : {}) : undefined;
+}
+
 /** @param {string} dataDir @returns {Promise<Allowlist>} */
 async function readAllowlist(dataDir) {
     try {
         const realDataDir = await realpath(dataDir);
-        const data = await readJson(await verifiedPluginFile(realDataDir, allowlistName));
+        const data = await readJson(await verifiedPluginFile(realDataDir, allowlistName), maximumBytes);
+        if (data === undefined) return { plugins: {} };
         if (!isObject(data) || !isObject(data.plugins)) throw new Error('Missing plugins object');
         if (Object.keys(data.plugins).length > maxEntries) throw new Error('Too many plugin settings');
         return { ...data, plugins: data.plugins };
@@ -147,7 +165,7 @@ async function readAllowlist(dataDir) {
 /** @param {string} root @param {string} id */
 async function getManifest(root, id) {
     const directory = await pluginDirectory(root, id);
-    const manifest = parsePluginManifest(await readJson(await verifiedPluginFile(directory, manifestName)));
+    const manifest = parsePluginManifest(await readJson(await verifiedPluginFile(directory, manifestName), maximumBytes));
     if (!manifest || manifest.id !== id) throw new Error('Manifest mismatch');
     return { directory, manifest };
 }
@@ -161,29 +179,6 @@ async function pluginDirectory(root, id) {
     if (!metadata.isDirectory() || metadata.isSymbolicLink() || relative(canonicalRoot, dirname(canonical))
         || relative(directory, canonical)) throw new Error('Plugin directory rejected');
     return canonical;
-}
-
-/** @param {string} path @returns {Promise<unknown>} */
-async function readJson(path) {
-    const file = await open(path, 'r');
-    try {
-        const content = Buffer.alloc(maximumBytes + 1);
-        let offset = 0;
-        while (offset < content.length) {
-            const { bytesRead } = await file.read(content, offset, content.length - offset, offset);
-            if (!bytesRead) break;
-            offset += bytesRead;
-        }
-        if (offset > maximumBytes) throw new RangeError('Plugin JSON file exceeds limit');
-        return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(content.subarray(0, offset)));
-    } finally {
-        await file.close();
-    }
-}
-
-/** @param {unknown} value @returns {value is Record<string,unknown>} */
-function isObject(value) {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
 /** @param {unknown} value @returns {value is Record<string,unknown> & {enabled:true}} */

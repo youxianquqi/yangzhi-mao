@@ -1,0 +1,11 @@
+{
+  "id": "agent-codex",
+  "name": "OpenAI Codex CLI",
+  "version": "1.0.0",
+  "entry": "index.js",
+  "slots": [],
+  "overrides": ["agent"],
+  "permissions": [
+    "provide:agent"
+  ]
+}

@@ -1,89 +1,80 @@
 // Owns typed plugin effects; only successful scopes publish hooks, routes, UI and services.
 // Disposing a scope unpublishes it before cancelling work or calling user cleanups.
-import { lstat, realpath } from 'node:fs/promises';
-import { basename, dirname, join, relative } from 'node:path';
 import { AppError, appError } from './errors.js';
+import { bounded, buildPluginContext, clean, createRouteResult, diagnose, freezeSnapshot,
+    hookSignals, normalizePrompt, notificationWork, serialize, startTasks } from './kernel-utils.js';
+import { defaultUiSlots, isDefaultUiSlot, overrideSlots, parsePluginManifest,
+    validService, verifiedPluginFile } from './plugin-manifest.js';
+import { observationEvents, observationSnapshot } from './plugin-observations.js';
 
-const idPattern = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
-const assetPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}\.(?:m?js|css)$/;
-const permissions = /** @type {const} */ (['storage', 'migrate', 'hooks', 'routes', 'ui', 'provide:agent', 'provide:storage']);
-const serviceSlots = /** @type {const} */ (['agent', 'storage']);
-const defaultUiSlots = /** @type {const} */ (['character-sidebar', 'thread-selector', 'main-view']);
-const slots = /** @type {const} */ (['sidebar', 'message-actions', 'toolbar', ...defaultUiSlots]);
-const overrideSlots = /** @type {const} */ ([...serviceSlots, ...defaultUiSlots]);
+export { bounded, diagnose } from './kernel-utils.js';
+export { parsePluginManifest, verifiedPluginFile } from './plugin-manifest.js';
+export { isPluginId } from './validate.js';
 
-const methods = /** @type {const} */ (['GET', 'POST', 'PUT', 'DELETE']);
-const events = /** @type {const} */ (['beforePrompt', 'onDelta', 'afterTurn', 'onSessionReset']);
 const maxContextBytes = 64 * 1024;
 const maxRouteBytes = 64 * 1024;
 const maxScopes = 32;
-const maxEffectsPerKind = 32;
 const initializationTimeoutMs = 10_000;
 const hookTimeoutMs = 2_000;
+const promptTimeoutMs = 10_000;
 const routeTimeoutMs = 10_000;
 
 /** @typedef {import('../types/json.js').JsonValue} JsonValue */
 /** @typedef {ReturnType<typeof createKernel>} Kernel */
-/** @typedef {import('./storage.js').StorageService} StorageService */
-/** @typedef {import('./storage.js').NamespaceStore} NamespaceStore */
+/** @typedef {import('./plugin-manifest.js').SlotName} SlotName */
+/** @typedef {import('./plugin-manifest.js').DefaultUiSlot} DefaultUiSlot */
+/** @typedef {import('./plugin-manifest.js').OverrideSlot} OverrideSlot */
+/** @typedef {import('./plugin-manifest.js').PluginManifest} PluginManifest */
+/** @typedef {import('./plugin-manifest.js').SlotDescriptor} SlotDescriptor */
+/** @typedef {import('./plugin-collection.js').CollectionStore} CollectionStore */
 /** @typedef {import('./agents/adapter.js').AgentService} AgentService */
-/** @typedef {{agent: AgentService, storage: StorageService}} Services */
-/** @typedef {typeof permissions[number]} Permission */
-/** @typedef {typeof slots[number]} SlotName */
-/** @typedef {typeof defaultUiSlots[number]} DefaultUiSlot */
-/** @typedef {typeof overrideSlots[number]} OverrideSlot */
+/** @typedef {import('./agents/adapter.js').PreparedPrompt} PreparedPrompt */
+/** @typedef {import('./kernel-utils.js').PluginDiagnostic} PluginDiagnostic */
+/** @typedef {import('./kernel-utils.js').PluginLog} PluginLog */
+/** @typedef {import('./kernel-utils.js').Services} Services */
+/** @typedef {import('./kernel-utils.js').ServiceFallbacks} ServiceFallbacks */
+/** @typedef {import('./kernel-utils.js').RouteMethod} RouteMethod */
+/** @typedef {import('./kernel-utils.js').SessionEvent} SessionEvent */
+/** @typedef {import('./kernel-utils.js').HookContext} HookContext */
+/** @typedef {import('./kernel-utils.js').AfterTurnEvent} AfterTurnEvent */
+/** @typedef {import('./kernel-utils.js').ThreadMutationEvent} ThreadMutationEvent */
+/** @typedef {import('./kernel-utils.js').PluginEvents} PluginEvents */
+/** @typedef {import('./kernel-utils.js').PromptBuilderInput} PromptBuilderInput */
+/** @typedef {import('./kernel-utils.js').PromptBuilder} PromptBuilder */
+/** @typedef {import('./kernel-utils.js').PluginRequest} PluginRequest */
+/** @typedef {import('./kernel-utils.js').RouteHandler} RouteHandler */
+/** @typedef {import('./kernel-utils.js').Cleanup} Cleanup */
+/** @typedef {import('./kernel-utils.js').PluginTask} PluginTask */
+/** @typedef {import('./kernel-utils.js').PluginContext} PluginContext */
+/** @typedef {import('./kernel-utils.js').Scope} Scope */
 /** @typedef {{slot:DefaultUiSlot,pluginId:string,action:'override'|'hide'}} DefaultUiClaim */
-/** @typedef {typeof methods[number]} RouteMethod */
-/** @typedef {{id:string,name:string,version:string,entry:string,slots:SlotName[],permissions:Permission[],overrides?:OverrideSlot[],hides?:DefaultUiSlot[]}} PluginManifest */
-/** @typedef {{tag:string,entry:string,style?:string}} SlotDescriptor */
 /** @typedef {SlotDescriptor & {pluginId:string,slot:SlotName}} PublicSlot */
-/** @typedef {{event:'plugin_failed',phase:string,code:string,pluginId?:string} | {event:'plugin_conflict',phase:'slot',code:'SLOT_CONFLICT',slot:OverrideSlot,pluginId:string,previousPluginId:string}} PluginDiagnostic */
-/** @typedef {(entry: PluginDiagnostic) => void} PluginLog */
-/** @typedef {{characterId:string,threadId?:string,sessionId:string|null}} SessionEvent */
-/** @typedef {SessionEvent & {character:Readonly<import('./agents/adapter.js').CharacterProfile>,message:string,stateless?:boolean,signal?:AbortSignal}} HookContext */
-/** @typedef {{beforePrompt:HookContext, onDelta:{characterId:string,threadId?:string,text:string}, afterTurn:SessionEvent,onSessionReset:SessionEvent}} PluginEvents */
 /** @typedef {{pluginId:string,data:JsonValue}} PromptContribution */
-/** @typedef {{id:string,body:unknown,signal:AbortSignal}} PluginRequest */
-/** @typedef {(request: PluginRequest) => unknown|Promise<unknown>} RouteHandler */
-/** @typedef {() => void | Promise<void>} Cleanup */
 /** @typedef {(ctx:PluginContext, config:Readonly<Record<string,unknown>>) => void|Cleanup|Promise<void|Cleanup>} ApplyPlugin */
 /** @typedef {{found:false}|{found:true,data:JsonValue}} RouteResult */
-/**
- * @typedef {object} PluginContext
- * @property {AbortSignal} signal Aborted when the plugin scope is removed.
- * @property {<K extends keyof Services>(name:K, impl:Services[K]) => void} provide
- * @property {<K extends keyof Services>(name:K) => Services[K]} inject
- * @property {<K extends keyof PluginEvents>(event:K, handler:(data:Readonly<PluginEvents[K]>) => K extends 'beforePrompt' ? JsonValue|void|Promise<JsonValue|void> : void|Promise<void>) => void} on
- * @property {{namespace:(pluginId:string)=>NamespaceStore}} storage
- * @property {{readCharacterField:(id:string, field:string)=>Promise<unknown>, hasTimeline:(id:string)=>Promise<boolean>}} migration
- * @property {{registerSlot:(slot:SlotName, descriptor:SlotDescriptor)=>void}} ui
- * @property {{register:(method:RouteMethod, resource:string, handler:RouteHandler)=>void}} routes
- * @property {(fn:Cleanup) => void} onDispose
- */
-/**
- * @typedef {object} Scope
- * @property {PluginManifest} manifest
- * @property {string|undefined} root
- * @property {AbortController} controller
- * @property {boolean} active
- * @property {Partial<Services>} services
- * @property {Map<keyof PluginEvents, Array<(data:never) => unknown>>} hooks
- * @property {Set<(data:never) => unknown>} pendingDeltas
- * @property {Map<string,RouteHandler>} routes
- * @property {Map<string,{slot:SlotName,descriptor:SlotDescriptor}>} ui
- * @property {Cleanup[]} cleanups
- */
 
 /**
  * Creates a local context registry around default services; plugins never become
  * visible before apply completes. Last enabled service override wins.
- * @param {Services & {log?:PluginLog}} defaults
+ * @param {Pick<Services,'storage'|'agent'> & {collection?:(pluginId:string)=>CollectionStore,log?:PluginLog}} options
  */
-export function createKernel({ storage, agent, log = () => {} }) {
-    /** @type {Services} */
+export function createKernel({ storage, agent, collection, log = () => {} }) {
+    /** @type {ServiceFallbacks} */
     const defaults = { storage, agent };
     /** @type {Map<string, Scope>} */
     const scopes = new Map();
+    /** @type {Map<string,Promise<boolean>>} */
+    const closing = new Map();
+    /** @type {Map<keyof PluginEvents, number>} */
+    const hookCounts = new Map();
+
+    /** @param {keyof PluginEvents} event @param {number} delta */
+    function adjustHookCount(event, delta) {
+        const next = (hookCounts.get(event) ?? 0) + delta;
+        if (next > 0) hookCounts.set(event, next);
+        else hookCounts.delete(event);
+    }
+
     /**
      * @param {PluginManifest} manifest
      * @param {ApplyPlugin} apply
@@ -93,20 +84,23 @@ export function createKernel({ storage, agent, log = () => {} }) {
      */
     async function register(manifest, apply, config = {}, root) {
         const safe = parsePluginManifest(manifest);
-        if (!safe || typeof apply !== 'function' || scopes.has(safe.id) || scopes.size >= maxScopes) {
+        if (!safe || typeof apply !== 'function' || scopes.has(safe.id) || closing.has(safe.id) || scopes.size + closing.size >= maxScopes) {
             diagnose(log, 'initialize', 'INVALID_REGISTRATION', safe?.id);
             return false;
         }
         /** @type {Scope} */
         const scope = {
             manifest: safe, root, active: false, controller: new AbortController(),
-            services: {}, hooks: new Map(), pendingDeltas: new Set(), routes: new Map(), ui: new Map(), cleanups: [],
+            services: {}, hooks: new Map(), pendingNotifications: new Set(), pendingTasks: [], routes: new Map(), ui: new Map(), cleanups: [],
         };
         scopes.set(safe.id, scope);
         try {
             await bounded(async () => {
-                const cleanup = await apply(context(scope, inject, tag =>
-                    [...scopes.values()].some(other => other !== scope && other.ui.has(tag)),
+                const cleanup = await apply(buildPluginContext(scope, inject, tag =>
+                    [...scopes.values()].some(other => other !== scope && other.ui.has(tag)), collection, log,
+                    (event, data) => provider('promptBuilder') === scope
+                        ? emit(/** @type {'onMemoryRetrieved'|'onEmotionChanged'} */ (event), data) : Promise.resolve(),
+                    event => adjustHookCount(event, 1),
                 ), config);
                 if (cleanup !== undefined && typeof cleanup !== 'function') throw new TypeError('Invalid cleanup');
                 if (typeof cleanup === 'function') {
@@ -129,6 +123,9 @@ export function createKernel({ storage, agent, log = () => {} }) {
                 }
             }
             scope.active = true;
+            for (const [event, handlers] of scope.hooks) {
+                if (handlers.length) adjustHookCount(event, handlers.length);
+            }
             for (const slot of overrideSlots) {
                 const owners = [...scopes.values()].filter(candidate => candidate.active && claims(candidate, slot));
                 if (owners.length < 2 || !owners.includes(scope)) continue;
@@ -138,9 +135,10 @@ export function createKernel({ storage, agent, log = () => {} }) {
                         slot, pluginId: winner.manifest.id, previousPluginId: previous.manifest.id });
                 } catch { /* Logging is not an app dependency. */ }
             }
+            startTasks(scope, log);
             return true;
-        } catch {
-            diagnose(log, 'initialize', 'APPLY_FAILED', safe.id);
+        } catch (error) {
+            diagnose(log, 'initialize', 'APPLY_FAILED', safe.id, error);
             if (scopes.get(safe.id) === scope) await unregister(safe.id);
             return false;
         }
@@ -149,25 +147,78 @@ export function createKernel({ storage, agent, log = () => {} }) {
     /** @param {string} id @returns {Promise<boolean>} */
     async function unregister(id) {
         const scope = scopes.get(id);
-        if (!scope) return false;
+        if (!scope) return closing.get(id) ?? false;
         scopes.delete(id);
-        scope.active = false;
+        if (scope.active) {
+            scope.active = false;
+            for (const [event, handlers] of scope.hooks) {
+                if (handlers.length) adjustHookCount(event, -handlers.length);
+            }
+        }
+        // Publish the drain before abort callbacks can request another teardown.
+        const drained = Promise.resolve().then(async () => {
+            await scope.taskDrain;
+            for (const cleanup of scope.cleanups.splice(0).reverse()) await clean(cleanup, log, id);
+            return true;
+        }).finally(() => closing.delete(id));
+        closing.set(id, drained);
+        scope.pendingTasks.length = 0;
         scope.controller.abort();
-        for (const cleanup of scope.cleanups.splice(0).reverse()) await clean(cleanup, log, id);
-        return true;
+        return drained;
     }
 
     /** @returns {Promise<void>} */
     async function dispose() {
-        await Promise.all([...scopes.keys()].reverse().map(unregister));
+        await Promise.all([...closing.values(), ...[...scopes.keys()].reverse().map(unregister)]);
     }
 
-    /** @template {keyof Services} K @param {K} name @returns {Services[K]} */
+    /** @param {keyof Services} name @returns {Scope|undefined} */
+    function provider(name) {
+        return [...scopes.values()].reverse().find(scope => scope.active && scope.services[name] !== undefined);
+    }
+
+    /** @template {keyof Services} K @param {K} name @returns {ServiceFallbacks[K]} */
     function inject(name) {
-        const providers = [...scopes.values()].reverse();
-        const owner = providers.find(scope => scope.active && scope.services[name] !== undefined);
-        const override = /** @type {Services[K]|undefined} */ (owner?.services[name]);
+        const override = /** @type {Services[K]|undefined} */ (provider(name)?.services[name]);
         return override ?? defaults[name];
+    }
+
+    /**
+     * No provider leaves the adapter's builder in charge; a failing provider must
+     * not leak untreated history by silently changing an in-flight turn.
+     * @param {Omit<PromptBuilderInput,'signal'|'analyze'> & {signal?:AbortSignal}} input
+     * @param {AbortSignal} [finished] Host turn lifetime; stays active through post-commit observation even after disconnect.
+     * @param {import('./agents/adapter.js').AnalyzeSemantics} [analyze] Pinned to the transport selected for this turn.
+     * @returns {Promise<{prompt:PreparedPrompt,signal:AbortSignal}|undefined>}
+     */
+    async function preparePrompt({ signal: caller, ...input }, finished, analyze) {
+        const scope = provider('promptBuilder');
+        const build = scope?.services.promptBuilder;
+        if (!build) return undefined;
+        const signal = AbortSignal.any(finished ? [...hookSignals(scope, caller), finished] : hookSignals(scope, caller));
+        const preparation = new AbortController();
+        const interrupt = () => preparation.abort(caller?.reason);
+        if (finished && caller) {
+            if (caller.aborted) interrupt();
+            else caller.addEventListener('abort', interrupt, { once: true });
+        }
+        try {
+            const snapshot = freezeSnapshot(structuredClone(input));
+            const prompt = await bounded(async operation => normalizePrompt(await build(
+                Object.freeze({ ...snapshot, signal: operation, ...(analyze && { analyze }) }),
+            )), [...hookSignals(scope, finished ?? caller), preparation.signal], promptTimeoutMs);
+            if (signal.aborted) throw appError('STREAM_ABORTED');
+            return { prompt, signal };
+        } catch (error) {
+            preparation.abort();
+            if (signal.aborted) throw appError('STREAM_ABORTED');
+            if (error instanceof AppError && error.status >= 400 && error.status < 500) throw error;
+            diagnose(log, 'promptBuilder', 'BUILDER_FAILED', scope.manifest.id, error);
+            throw appError('AGENT_PROTOCOL');
+        } finally {
+            // Keep the prepared revision available to afterTurn when a disconnect races the atomic rename.
+            if (finished) caller?.removeEventListener('abort', interrupt);
+        }
     }
 
     /** Replaces the host fallback for future requests, independently of plugin scopes. @param {AgentService} next */
@@ -183,6 +234,7 @@ export function createKernel({ storage, agent, log = () => {} }) {
 
     /** @param {HookContext} payload @returns {Promise<PromptContribution[]>} */
     async function collectContext(payload) {
+        if (!hookCounts.get('beforePrompt')) return [];
         const outcomes = await Promise.all([...scopes.values()].filter(scope => scope.active).flatMap(scope =>
             (scope.hooks.get('beforePrompt') ?? []).map(async handler => {
                 try {
@@ -191,8 +243,8 @@ export function createKernel({ storage, agent, log = () => {} }) {
                     }))), hookSignals(scope, payload.signal), hookTimeoutMs);
                     if (data === undefined || data === null || !scope.active || payload.signal?.aborted) return undefined;
                     return { scope, value: serialize(data, maxContextBytes) };
-                } catch {
-                    if (scope.active && !payload.signal?.aborted) diagnose(log, 'beforePrompt', 'HOOK_FAILED', scope.manifest.id);
+                } catch (error) {
+                    if (scope.active && !payload.signal?.aborted) diagnose(log, 'beforePrompt', 'HOOK_FAILED', scope.manifest.id, error);
                     return undefined;
                 }
             })));
@@ -212,27 +264,55 @@ export function createKernel({ storage, agent, log = () => {} }) {
      * @template {Exclude<keyof PluginEvents,'beforePrompt'>} K
      * @param {K} event @param {PluginEvents[K]} payload @returns {Promise<void>}
      */
-    async function emit(event, payload) {
-        const snapshot = Object.freeze({ ...payload });
-        await Promise.all([...scopes.values()].filter(scope => scope.active).flatMap(scope =>
-            (scope.hooks.get(event) ?? []).map(async handler => {
-                // A lagging delta handler cannot queue unbounded work behind the chat stream.
-                const delta = event === 'onDelta';
-                if (delta && scope.pendingDeltas.has(handler)) return;
-                if (delta) scope.pendingDeltas.add(handler);
-                let started = false;
-                try {
-                    await bounded(() => {
-                        started = true;
-                        const invoke = () => handler(/** @type {never} */ (snapshot));
-                        return delta ? deltaWork(scope, handler, invoke) : invoke();
-                    }, hookSignals(scope), hookTimeoutMs);
-                } catch {
-                    if (scope.active) diagnose(log, event, 'HOOK_FAILED', scope.manifest.id);
-                } finally {
-                    if (delta && !started) scope.pendingDeltas.delete(handler);
-                }
-            })));
+    function emit(event, payload) {
+        // O(1) guard skips snapshot cloning, Object.freeze, and Promise allocation on unsubscribed hot paths like onDelta.
+        if (!hookCounts.get(event)) return Promise.resolve();
+        return dispatchEvent(event, payload);
+    }
+
+    /**
+     * @template {Exclude<keyof PluginEvents,'beforePrompt'>} K
+     * @param {K} event @param {PluginEvents[K]} payload @returns {Promise<void>}
+     */
+    async function dispatchEvent(event, payload) {
+        const observation = observationEvents.some(name => name === event);
+        const snapshot = observation ? observationSnapshot(event, payload) : { ...payload };
+        if (!snapshot) return;
+        if (event === 'onThreadMutated' || event === 'onSessionReset' || event === 'afterTurn') {
+            for (const key of ['provider', 'revisionId', 'timestamp', 'message']) {
+                const desc = Object.getOwnPropertyDescriptor(payload, key);
+                if (desc && !desc.enumerable) Object.defineProperty(snapshot, key, { value: freezeSnapshot(structuredClone(desc.value)) });
+            }
+        }
+        Object.freeze(snapshot);
+        const transient = observation || event === 'onDelta';
+        /** @type {Promise<void>[]} */
+        const deliveries = [];
+        for (const scope of scopes.values()) {
+            if (!scope.active) continue;
+            const handlers = scope.hooks.get(event);
+            if (!handlers?.length) continue;
+            for (const handler of handlers) {
+                deliveries.push((async () => {
+                    // Optional observers and deltas must never build a backlog behind the chat stream.
+                    if (transient && scope.pendingNotifications.has(handler)) return;
+                    if (transient) scope.pendingNotifications.add(handler);
+                    let started = false;
+                    try {
+                        await bounded(() => {
+                            started = true;
+                            const invoke = () => handler(/** @type {never} */ (snapshot));
+                            return transient ? notificationWork(scope, handler, invoke) : invoke();
+                        }, hookSignals(scope), hookTimeoutMs);
+                    } catch (error) {
+                        if (scope.active) diagnose(log, event, 'HOOK_FAILED', scope.manifest.id, error);
+                    } finally {
+                        if (transient && !started) scope.pendingNotifications.delete(handler);
+                    }
+                })());
+            }
+        }
+        await Promise.all(deliveries);
     }
 
     /** @returns {DefaultUiClaim[]} */
@@ -268,7 +348,8 @@ export function createKernel({ storage, agent, log = () => {} }) {
         try {
             const path = await verifiedPluginFile(scope.root, filename);
             return scope.active ? path : undefined;
-        } catch {
+        } catch (error) {
+            if (scope.active && error?.code !== 'ENOENT') diagnose(log, 'asset', 'ASSET_FAILED', pluginId, error);
             return undefined;
         }
     }
@@ -283,272 +364,21 @@ export function createKernel({ storage, agent, log = () => {} }) {
         if (!scope || !handler) return { found: false };
         try {
             const out = await bounded(signal => handler({ ...request, signal }), hookSignals(scope, request.signal), routeTimeoutMs);
-            return scope.active ? { found: true, data: serialize(out ?? null, maxRouteBytes).data } : { found: false };
+            return scope.active ? createRouteResult(out, maxRouteBytes) : { found: false };
         } catch (error) {
             if (request.signal.aborted) throw appError('STREAM_ABORTED');
             if (!scope.active) return { found: false };
             if (error instanceof AppError && error.status >= 400 && error.status < 500) throw error;
-            diagnose(log, 'route', 'HANDLER_FAILED', pluginId);
+            diagnose(log, 'route', 'HANDLER_FAILED', pluginId, error);
             throw appError('INTERNAL_ERROR');
         }
     }
 
-    return { register, unregister, dispose, inject, setDefaultAgent, isActive, collectContext, emit, getDefaultUi, getSlots, asset, dispatchRoute };
-}
-
-/** @param {unknown} value @returns {PluginManifest | undefined} */
-export function parsePluginManifest(value) {
-    if (!isObject(value)) return undefined;
-    const { id, name, version, entry, slots: declaredSlots, permissions: declaredPermissions } = value;
-    if (!isPluginId(id) || typeof name !== 'string' || !name.trim() || name.length > 80
-        || typeof version !== 'string' || !/^\d+\.\d+\.\d+(?:-[\da-z.-]+)?(?:\+[\da-z.-]+)?$/i.test(version) || version.length > 40
-        || !isAsset(entry, 'js') || !uniqueMembers(declaredSlots, slots) || !uniqueMembers(declaredPermissions, permissions)) {
-        return undefined;
-    }
-    const overrides = value.overrides === undefined ? [] : value.overrides;
-    const hides = value.hides === undefined ? [] : value.hides;
-    if (!uniqueMembers(overrides, overrideSlots) || !uniqueMembers(hides, defaultUiSlots)
-        || hides.some(slot => overrides.includes(slot))
-        || overrides.some(slot => isDefaultUiSlot(slot)
-            ? !declaredSlots.includes(slot) || !declaredPermissions.includes('ui')
-            : !declaredPermissions.includes(servicePermission(slot)))
-        || (hides.length && !declaredPermissions.includes('ui'))
-        || defaultUiSlots.some(slot => declaredSlots.includes(slot) && !overrides.includes(slot))) return undefined;
-    return { id, name, version, entry, slots: [...declaredSlots], permissions: [...declaredPermissions],
-        overrides: [...overrides], hides: [...hides] };
-}
-
-/** @param {string} slot @returns {slot is DefaultUiSlot} */
-function isDefaultUiSlot(slot) {
-    return defaultUiSlots.some(candidate => candidate === slot);
-}
-
-/** @param {keyof Services} name @returns {Permission} */
-function servicePermission(name) {
-    return name === 'agent' ? 'provide:agent' : 'provide:storage';
+    return { register, unregister, dispose, inject, preparePrompt, setDefaultAgent, isActive, collectContext, emit, getDefaultUi, getSlots, asset, dispatchRoute };
 }
 
 /** @param {Scope} scope @param {OverrideSlot} slot */
 function claims(scope, slot) {
     if (!isDefaultUiSlot(slot)) return scope.services[slot] !== undefined;
     return scope.manifest.hides?.includes(slot) || (scope.root && scope.manifest.overrides?.includes(slot));
-}
-
-/** @param {unknown} value @returns {value is string} */
-export function isPluginId(value) {
-    return typeof value === 'string' && value.length <= 48 && idPattern.test(value) && !Object.hasOwn(Object.prototype, value);
-}
-
-/**
- * Resolves a known direct file only. Symlinks and junctions are rejected even
- * when they point inside the plugin tree.
- * @param {string} directory @param {string} filename @returns {Promise<string>}
- */
-export async function verifiedPluginFile(directory, filename) {
-    if (basename(filename) !== filename || /[\\/:]/.test(filename)) throw new Error('File name rejected');
-    const path = join(directory, filename);
-    const entry = await lstat(path);
-    const canonical = await realpath(path);
-    if (!entry.isFile() || entry.isSymbolicLink() || relative(directory, dirname(canonical)) || basename(canonical) !== filename) {
-        throw new Error('Plugin file rejected');
-    }
-    return canonical;
-}
-
-/** @param {PluginLog} log @param {string} phase @param {string} code @param {string} [pluginId] */
-export function diagnose(log, phase, code, pluginId) {
-    try { log({ event: 'plugin_failed', phase, code, ...(pluginId ? { pluginId } : {}) }); } catch { /* Logging is not an app dependency. */ }
-}
-
-/**
- * @template T
- * @param {(signal:AbortSignal) => T|Promise<T>} task
- * @param {AbortSignal[]} signals
- * @param {number} ms
- * @returns {Promise<T>}
- */
-export async function bounded(task, signals, ms) {
-    const timer = new AbortController();
-    const signal = AbortSignal.any([...signals, timer.signal]);
-    if (signal.aborted) throw signal.reason;
-    const timeout = setTimeout(() => timer.abort(), ms);
-    let detach = () => {};
-    try {
-        /** @type {Promise<T>} */
-        const interrupted = new Promise((_, reject) => {
-            const stop = () => reject(signal.reason);
-            signal.addEventListener('abort', stop, { once: true });
-            detach = () => signal.removeEventListener('abort', stop);
-        });
-        /** @type {Promise<T>} */
-        let execution;
-        try { execution = Promise.resolve(task(signal)); }
-        catch (error) { execution = Promise.reject(error); }
-        return await Promise.race([interrupted, execution]);
-    } finally {
-        clearTimeout(timeout);
-        detach();
-    }
-}
-
-/** @param {Scope} scope @param {Kernel['inject']} inject @param {(tag:string)=>boolean} tagInUse @returns {PluginContext} */
-function context(scope, inject, tagInUse) {
-    const { manifest, controller, services, hooks, ui, routes, cleanups } = scope;
-    const { signal } = controller;
-    /** @param {Permission} [permission] */
-    function ensure(permission) {
-        if (signal.aborted) throw new Error('Plugin removed');
-        if (permission && !manifest.permissions.includes(permission)) throw new Error('Plugin permission missing');
-    }
-    return Object.freeze(/** @type {PluginContext} */ ({
-        signal,
-        provide(name, impl) {
-            if (name !== 'agent' && name !== 'storage') throw new Error('Unknown service');
-            ensure(servicePermission(name));
-            if (scope.active || !validService(name, impl) || services[name] !== undefined) throw new Error('Invalid or duplicate service');
-            Object.assign(services, { [name]: impl });
-        },
-        inject(name) {
-            if (name !== 'agent' && name !== 'storage') throw new Error('Unknown service');
-            ensure(servicePermission(name));
-            return services[name] ?? inject(name);
-        },
-        on(event, handler) {
-            ensure('hooks');
-            if (!events.includes(event) || typeof handler !== 'function') throw new Error('Invalid hook');
-            const handlers = hooks.get(event) ?? [];
-            if (handlers.length >= maxEffectsPerKind) throw new Error('Too many hooks');
-            handlers.push(handler);
-            hooks.set(event, handlers);
-        },
-        storage: Object.freeze({
-            namespace(pluginId) {
-                ensure('storage');
-                if (pluginId !== manifest.id) throw new Error('Foreign plugin namespace');
-                /** @returns {NamespaceStore} */
-                function access() {
-                    ensure('storage');
-                    return inject('storage').namespace(pluginId);
-                }
-                return Object.freeze({
-                    /** @param {string} key */
-                    get: key => access().get(key),
-                    /** @param {string} key @param {JsonValue} value @param {AbortSignal} [operation] */
-                    set: (key, value, operation) => access().set(key, value, operation ? AbortSignal.any([signal, operation]) : signal),
-                    /** @param {string} key */
-                    delete: key => access().delete(key),
-                });
-            },
-        }),
-        migration: Object.freeze({
-            readCharacterField(id, field) {
-                ensure('migrate');
-                return inject('storage').readLegacyField(id, field);
-            },
-            hasTimeline(id) {
-                ensure('migrate');
-                const store = inject('storage');
-                return store.hasTimeline ? store.hasTimeline(id) : Promise.resolve(false);
-            },
-        }),
-        ui: Object.freeze({
-            registerSlot(slot, descriptor) {
-                ensure('ui');
-                if (scope.active || !manifest.slots.includes(slot) || !isDescriptor(descriptor, manifest.id)
-                    || descriptor.entry === manifest.entry || tagInUse(descriptor.tag) || ui.has(descriptor.tag) || ui.size >= maxEffectsPerKind) throw new Error('Invalid or duplicate UI slot');
-                ui.set(descriptor.tag, { slot, descriptor: { ...descriptor } });
-            },
-        }),
-        routes: Object.freeze({
-            register(method, resource, handler) {
-                ensure('routes');
-                const key = method + ':' + resource;
-                if (!methods.includes(method) || !isPluginId(resource) || typeof handler !== 'function'
-                    || routes.has(key) || routes.size >= maxEffectsPerKind) throw new Error('Invalid or duplicate plugin route');
-                routes.set(key, handler);
-            },
-        }),
-        onDispose(fn) {
-            ensure();
-            if (typeof fn !== 'function' || cleanups.length >= maxEffectsPerKind) throw new Error('Invalid or excess cleanup');
-            cleanups.push(fn);
-        },
-    }));
-}
-
-/** @param {Scope} scope @param {(data:never)=>unknown} handler @param {()=>unknown} invoke */
-function deltaWork(scope, handler, invoke) {
-    let pending = false;
-    try {
-        const value = invoke();
-        if (value && typeof value === 'object' && 'then' in value) {
-            const work = Promise.resolve(value).finally(() => scope.pendingDeltas.delete(handler));
-            pending = true;
-            return work;
-        }
-        return value;
-    } finally {
-        if (!pending) scope.pendingDeltas.delete(handler);
-    }
-}
-
-/** @param {Scope} scope @param {AbortSignal} [signal] @returns {AbortSignal[]} */
-function hookSignals(scope, signal) {
-    return signal ? [scope.controller.signal, signal] : [scope.controller.signal];
-}
-
-/** @param {Cleanup} cleanup @param {PluginLog} log @param {string} id */
-async function clean(cleanup, log, id) {
-    try { await bounded(cleanup, [], hookTimeoutMs); } catch { diagnose(log, 'dispose', 'CLEANUP_FAILED', id); }
-}
-
-/** @param {unknown} data @param {number} maximum @returns {{data:JsonValue,bytes:number}} */
-function serialize(data, maximum) {
-    const text = JSON.stringify(data);
-    if (typeof text !== 'string') throw new TypeError('Not JSON');
-    const bytes = Buffer.byteLength(text);
-    if (bytes > maximum) throw new RangeError('Plugin JSON data exceeds limit');
-    return { data: JSON.parse(text), bytes };
-}
-
-/** @param {unknown} value @returns {value is Record<string,unknown>} */
-function isObject(value) {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
-}
-
-/** @template {string} T @param {unknown} value @param {readonly T[]} known @returns {value is T[]} */
-function uniqueMembers(value, known) {
-    return Array.isArray(value) && value.length <= known.length && new Set(value).size === value.length
-        && value.every(member => known.includes(member));
-}
-
-/** @param {unknown} entry @param {'js'|'css'} kind @returns {entry is string} */
-function isAsset(entry, kind) {
-    return typeof entry === 'string' && assetPattern.test(entry)
-        && (kind === 'js' ? /\.m?js$/.test(entry) : entry.endsWith('.css'));
-}
-
-/** @param {unknown} descriptor @param {string} id @returns {descriptor is SlotDescriptor} */
-function isDescriptor(descriptor, id) {
-    return isObject(descriptor) && typeof descriptor.tag === 'string'
-        && descriptor.tag.startsWith(id + '-') && !descriptor.tag.startsWith('write-') && isPluginId(descriptor.tag)
-        && isAsset(descriptor.entry, 'js') && (descriptor.style === undefined || isAsset(descriptor.style, 'css'));
-}
-
-/** @param {keyof Services} name @param {unknown} value */
-function validService(name, value) {
-    if (!isObject(value)) return false;
-    if (name === 'agent') return isPluginId(value.id) && typeof value.run === 'function'
-        && (!('stream' in value.run) || value.run.stream === undefined || typeof value.run.stream === 'function')
-        && (value.stateless === undefined || typeof value.stateless === 'boolean');
-    const { characters, threads, archive } = value;
-    return isRecordStore(characters) && (threads === undefined || isRecordStore(threads))
-        && (archive === undefined || (isObject(archive) && typeof archive.read === 'function'))
-        && typeof value.namespace === 'function' && typeof value.readLegacyField === 'function'
-        && (value.hasTimeline === undefined || typeof value.hasTimeline === 'function');
-}
-
-/** @param {unknown} value */
-function isRecordStore(value) {
-    return isObject(value) && ['get', 'list', 'save', 'delete'].every(member => typeof value[member] === 'function');
 }

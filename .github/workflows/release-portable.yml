@@ -32,6 +32,7 @@ jobs:
       - name: Quality gate (check and test)
         run: |
           npm run check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm test
 
       - name: Download official Node.js win-x64 binary and verify SHA-256
@@ -94,15 +95,21 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF -replace '^refs/tags/', ''
+          $repo = $env:GITHUB_REPOSITORY
           Write-Host "Publishing portable release assets for tag: $tag"
           $zip = (Get-ChildItem -Path dist -Filter "Write-*-win32-x64.zip" | Select-Object -First 1).FullName
           $sha = (Get-ChildItem -Path dist -Filter "Write-*-win32-x64.zip.sha256" | Select-Object -First 1).FullName
+          if (-not $zip -or -not $sha) { throw 'Portable archive or checksum is missing.' }
 
-          $existing = gh release view $tag 2>&1
-          if ($LASTEXITCODE -eq 0) {
+          # An empty successful listing means absence. A failed or partial list never authorizes a create.
+          $PSNativeCommandUseErrorActionPreference = $false
+          $releaseTags = @(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[].tag_name')
+          if ($LASTEXITCODE -ne 0) { throw 'Unable to verify the GitHub Release list; not publishing assets.' }
+          if ($releaseTags -ccontains $tag) {
               Write-Host "GitHub Release $tag exists, uploading assets..."
-              gh release upload $tag $zip $sha --clobber
+              gh release upload $tag $zip $sha --repo $repo --clobber
           } else {
               Write-Host "Creating GitHub Release $tag and attaching assets..."
-              gh release create $tag $zip $sha --title $tag --generate-notes
+              gh release create $tag $zip $sha --repo $repo --verify-tag --title $tag --generate-notes
           }
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

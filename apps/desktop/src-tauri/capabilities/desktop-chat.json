@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop-chat",
+  "description": "Only the bundled backend's main and mini pages can relay replies or request UI actions. Rust validates the exact origin and assigned port.",
+  "local": false,
+  "windows": ["main", "mini-chat"],
+  "remote": { "urls": ["http://127.0.0.1:*/*"] },
+  "permissions": ["allow-desktop-reply", "allow-desktop-action"]
+}

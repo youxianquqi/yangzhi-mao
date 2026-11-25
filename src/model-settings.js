@@ -1,8 +1,9 @@
 // The public settings view never carries a stored or environment credential.
+import { isObject } from './validate.js';
 import { join } from 'node:path';
 import { createCharacterLock } from './character-lock.js';
 import { AppError, appError } from './errors.js';
-import { atomicJson, privateDirectory, readJson } from './private-json.js';
+import { atomicJson, fileVersion, privateDirectory, readJson, regularFile } from './private-json.js';
 import {
     createOpenAIService, isLoopbackUrl, normalizeOpenAIBaseUrl, normalizeOpenAIModel,
     normalizeOpenAIToken, probeOpenAIConnection,
@@ -40,10 +41,12 @@ export async function createModelSettings(dataDir, { env = process.env, fetcher 
 
     async function readSelection() {
         try {
-            const saved = await readJson(file, maxFileBytes);
-            return saved === undefined ? fallback : readForm(saved);
+            /** @type {string|undefined} */
+            let stamp;
+            const saved = await readJson(file, maxFileBytes, version => { stamp = version; });
+            return saved === undefined ? { selection: fallback, stamp: null } : { selection: readForm(saved), stamp };
         } catch (cause) {
-            throw appError('STORAGE_ERROR', { cause, message: '无法读取模型设置，请检查数据目录中的 secrets.json。' });
+            throw invalidSettings(cause);
         }
     }
 
@@ -66,13 +69,14 @@ export async function createModelSettings(dataDir, { env = process.env, fetcher 
     }
 
     let current = await readSelection();
-    let effective = resolveSelection(current);
-    let agent = createOpenAIService(current.preset, effective.settings);
+    let effective = resolveSelection(current.selection);
+    let agent = createOpenAIService(current.selection.preset, effective.settings);
+    let observation = 0;
 
     function describe() {
         const { token, configured, baseUrl, model } = effective.settings;
         return {
-            preset: current.preset, baseUrl, model, configured,
+            preset: current.selection.preset, baseUrl, model, configured,
             apiKeyConfigured: Boolean(token),
             // A very short test key must not be returned in its entirety.
             apiKeyLast4: token?.length > 4 ? token.slice(-4) : null,
@@ -81,24 +85,48 @@ export async function createModelSettings(dataDir, { env = process.env, fetcher 
         };
     }
 
+    /** @param {Awaited<ReturnType<typeof readSelection>>} next */
+    function install(next) {
+        const resolved = resolveSelection(next.selection);
+        if (current.selection.preset !== next.selection.preset || effective.settings.baseUrl !== resolved.settings.baseUrl
+            || effective.settings.model !== resolved.settings.model || effective.settings.token !== resolved.settings.token) {
+            agent = createOpenAIService(next.selection.preset, resolved.settings);
+        }
+        current = next;
+        effective = resolved;
+        observation++;
+    }
+
+    // Atomic external saves invalidate the small in-memory adapter snapshot. On stable files,
+    // checking identity is enough; a late read must never overwrite a newer local observation.
+    async function refresh() {
+        for (;;) {
+            const started = observation;
+            const stat = await regularFile(file).catch(cause => { throw invalidSettings(cause); });
+            const stamp = stat ? fileVersion(stat) : null;
+            if (started !== observation) continue;
+            if (stamp !== undefined && current.stamp === stamp) return;
+            const next = await readSelection();
+            if (started !== observation) continue;
+            install(next);
+            return;
+        }
+    }
+
     return {
         describe,
+        refresh,
         /** @returns {AgentService} Effective adapter pinned to the configuration at acquisition. */
         getAgent: () => agent,
         /** @param {unknown} body @param {AbortSignal} [signal] */
         async save(body, signal) {
             const release = await lock.acquire(settingsLock);
             try {
-                const currentOnDisk = await readSelection();
-                const next = readForm(body, currentOnDisk);
-                const nextEffective = resolveSelection(next);
+                const { selection } = await readSelection();
+                const next = readForm(body, selection);
                 await atomicJson(file, JSON.stringify(next, null, 2) + '\n', signal);
-                if (current.preset !== next.preset || effective.settings.baseUrl !== nextEffective.settings.baseUrl
-                    || effective.settings.model !== nextEffective.settings.model || effective.settings.token !== nextEffective.settings.token) {
-                    agent = createOpenAIService(next.preset, nextEffective.settings);
-                }
-                current = next;
-                effective = nextEffective;
+                // The next disk observation establishes the stamp, even if another writer won the following commit.
+                install({ selection: next, stamp: undefined });
                 return describe();
             } finally {
                 await release();
@@ -106,7 +134,9 @@ export async function createModelSettings(dataDir, { env = process.env, fetcher 
         },
         /** @param {unknown} body @param {AbortSignal} [signal] */
         async testConnection(body, signal) {
-            const next = isObject(body) && Object.keys(body).length === 0 ? current : readForm(body, current);
+            await refresh();
+            const selection = current.selection;
+            const next = isObject(body) && Object.keys(body).length === 0 ? selection : readForm(body, selection);
             const url = new URL(next.baseUrl);
             if (!isLoopbackUrl(url) && !providerOrigins[next.preset].has(url.origin)) {
                 throw appError('INVALID_INPUT', { message: '测试连接仅支持所选预设的官方 API 或本机回环地址。' });
@@ -116,6 +146,11 @@ export async function createModelSettings(dataDir, { env = process.env, fetcher 
             return probeOpenAIConnection(settings, signal);
         },
     };
+}
+
+/** @param {unknown} cause */
+function invalidSettings(cause) {
+    return appError('STORAGE_ERROR', { cause, message: '无法读取模型设置，请检查数据目录中的 secrets.json。' });
 }
 
 /** @param {unknown} body @param {ModelSelection} [previous] @returns {ModelSelection} */
@@ -144,9 +179,4 @@ function readForm(body, previous) {
             message: cause instanceof Error ? cause.message : '模型设置无效。',
         });
     }
-}
-
-/** @param {unknown} value @returns {value is Record<string,unknown>} */
-function isObject(value) {
-    return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

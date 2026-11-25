@@ -9,6 +9,6 @@
     "noEmit": true,
     "types": []
   },
-  "include": ["server.js", "src/**/*.js", "public/**/*.js", "plugins/**/*.js", "types/**/*.d.ts"],
+  "include": ["server.js", "src/**/*.js", "public/**/*.js", "plugins/**/*.js", "mcp/**/*.js", "mcp/**/*.mjs", "types/**/*.d.ts"],
   "exclude": ["node_modules", "data"]
 }

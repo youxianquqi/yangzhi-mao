@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const platforms = new Set(['win32', 'darwin', 'linux']);
 const architectures = new Set(['x64', 'arm64']);
-const builtins = ['_template', 'agent-antigravity', 'agent-openai-compat', 'card-importer', 'persona-guard', 'story-clues'];
+const builtins = ['_template', 'agent-antigravity', 'agent-codex', 'agent-openai-compat', 'card-importer', 'memory-v1', 'persona-guard', 'story-clues'];
 export const usage = '用法：node scripts/package-portable.mjs --runtime <官方 Node.js 解压目录> --out <产物目录>'
     + ' [--platform win32|darwin|linux] [--arch x64|arm64]';
 
@@ -134,7 +134,8 @@ export async function computeFileSha256(filePath) {
 async function copyProject(dest) {
     for (const file of [
         'LICENSE', 'README.md', 'CHANGELOG.md', 'package.json', 'package-lock.json', 'server.js',
-        'start.bat', 'scripts/start-local.mjs',
+        'BOOTSTRAP.md', 'SKILL.md', 'mcp/server.mjs', 'mcp/tools.js',
+        'start.bat', 'scripts/start-local.mjs', 'public/favicon.svg',
     ]) await copySelected(root, dest, file);
     for (const script of ['start.command', 'start.sh']) {
         const source = await checkedPath(root, script, 'file');

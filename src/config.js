@@ -26,7 +26,7 @@ const TIMEOUT_RANGE = { fallback: DEFAULT_CODEX_TIMEOUT_MS, min: 1000, max: 600_
  * @returns {RuntimeConfig} Validated configuration or a startup error for invalid values.
  */
 export function readConfig(root, env = process.env) {
-    const useCodex = env.WRITE_AGENT === 'codex';
+    const useCodex = env.WRITE_AGENT?.trim().toLowerCase() === 'codex';
     return {
         port: integerSetting(env, 'PORT', PORT_RANGE),
         dataDir: resolve(root, env.DATA_DIR?.trim() || 'data'),

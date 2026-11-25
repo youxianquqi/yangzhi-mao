@@ -10,6 +10,7 @@ import { DEFAULT_PROVIDER, JSON_BODY_LIMIT, LIMITS, LOOPBACK_HOST, readConfig } 
 import { AppError, appError } from './src/errors.js';
 import { createKernel } from './src/kernel.js';
 import { createModelSettings } from './src/model-settings.js';
+import { createPluginCollections } from './src/plugin-collection.js';
 import { createPluginManager } from './src/plugin-loader.js';
 import { createStorageService, normalizeCharacterId } from './src/storage.js';
 
@@ -46,14 +47,31 @@ export async function createRuntime({
     dataDir = join(root, 'data'), pluginsDir = join(root, 'plugins'), agent, storage, logger = console, env = process.env, modelFetch,
 } = {}) {
     /** @type {import('./src/kernel.js').PluginLog} */
-    const log = detail => logger.error(JSON.stringify({ timestamp: new Date().toISOString(), ...detail }));
+    const log = detail => logger.error(JSON.stringify({ timestamp: new Date().toISOString(), ...detail,
+        ...(detail.event === 'plugin_failed' && detail.errorName ? { errorName: detail.errorName } : {}) }));
     const models = await createModelSettings(dataDir, { env, fetcher: modelFetch });
     /** @type {AgentService | undefined} */
     const explicitAgent = agent && { id: DEFAULT_PROVIDER, run: agent };
-    const kernel = createKernel({ storage: storage ?? await createStorageService(dataDir), agent: explicitAgent ?? models.getAgent(), log });
-    const chat = await createChatService({ dataDir, kernel });
+    const kernel = createKernel({
+        storage: storage ?? await createStorageService(dataDir), agent: explicitAgent ?? models.getAgent(),
+        collection: createPluginCollections(dataDir), log,
+    });
     const plugins = createPluginManager(kernel, { dataDir, pluginsDir, log, safeMode: env.SAFE_MODE === '1' });
+    const chat = await createChatService({ dataDir, kernel });
     await plugins.load();
+
+    let defaultAgent = models.getAgent();
+    function syncDefaultAgent() {
+        const next = models.getAgent();
+        if (explicitAgent || defaultAgent === next) return;
+        kernel.setDefaultAgent(next);
+        defaultAgent = next;
+    }
+
+    async function refreshDefaultAgent() {
+        await models.refresh();
+        syncDefaultAgent();
+    }
 
     async function settingsView() {
         const model = models.describe();
@@ -70,25 +88,37 @@ export async function createRuntime({
     app.disable('x-powered-by');
     app.use(secureRequest);
     app.use(apiRoot, requireJson, express.json({ limit: JSON_BODY_LIMIT }));
-    app.get(apiRoot + '/health', (_req, res) => res.json({ status: 'ok', agent: kernel.inject('agent').id }));
+    app.get(apiRoot + '/health', async (_req, res) => {
+        if (!explicitAgent) await refreshDefaultAgent();
+        res.json({ status: 'ok', agent: kernel.inject('agent').id });
+    });
     app.get(apiRoot + '/plugins/ui', (_req, res) => res.json(kernel.getSlots()));
     app.get(apiRoot + '/plugins/ui/defaults', (_req, res) => res.json(kernel.getDefaultUi()));
     const settings = apiRoot + '/settings';
     app.use(settings, localSettingsOnly);
-    app.get(settings, async (_req, res) => res.json(await settingsView()));
+    app.get(settings, async (_req, res) => {
+        await refreshDefaultAgent();
+        res.json(await settingsView());
+    });
     app.put(settings + '/model', async (req, res) => withRequestAbort(req, res, async ({ signal }) => {
         await models.save(req.body, signal);
-        if (!explicitAgent) kernel.setDefaultAgent(models.getAgent());
+        syncDefaultAgent();
         if (!signal.aborted) res.json(await settingsView());
     }));
     app.post(settings + '/model/test', async (req, res) => withRequestAbort(req, res, async ({ signal }) => {
         const result = await models.testConnection(req.body, signal);
+        syncDefaultAgent();
         if (!signal.aborted) res.json(result);
     }));
     app.put(settings + '/plugins/:id', async (req, res) => {
         if (typeof req.body?.enabled !== 'boolean') throw appError('INVALID_INPUT');
+        await refreshDefaultAgent();
         await plugins.setEnabled(req.params.id, req.body.enabled);
         res.json(await settingsView());
+    });
+    app.use(characters, async (req, _res, next) => {
+        if (!explicitAgent && !(req.method === 'GET' && req.path === '/')) await refreshDefaultAgent();
+        next();
     });
     registerCharacterRoutes(app, chat, logger);
     registerThreadRoutes(app, chat, logger);
@@ -98,7 +128,9 @@ export async function createRuntime({
         });
         if (controller.signal.aborted) return;
         if (!result.found) throw appError('ROUTE_NOT_FOUND');
-        res.json(result.data);
+        const routeJson = /** @type {{json?:string}} */ (result).json;
+        if (typeof routeJson === 'string') res.type(jsonContentType).send(routeJson);
+        else res.json(result.data);
     }));
     app.use(apiRoot, (_req, _res, next) => next(appError('ROUTE_NOT_FOUND')));
     app.get('/plugin-assets/:pluginId/:filename', async (req, res) => {
@@ -268,16 +300,27 @@ function localRequest(req) {
     const host = req.get('host')?.toLowerCase();
     const port = req.socket.localPort;
     const portSuffix = port === 80 ? '' : ':' + port;
-    const origin = req.get('origin');
-    return (host === LOOPBACK_HOST + portSuffix || host === 'localhost' + portSuffix)
-        && (!origin || origin === 'http://' + host);
+    const origin = req.get('origin')?.toLowerCase().replace(/\/+$/, '');
+    const validHosts = new Set([LOOPBACK_HOST + portSuffix, 'localhost' + portSuffix]);
+    if (!host || !validHosts.has(host)) return false;
+    if (!origin) return true;
+    const validOrigins = new Set([
+        'http://' + host,
+        'http://' + LOOPBACK_HOST + portSuffix,
+        'http://localhost' + portSuffix,
+        'http://' + LOOPBACK_HOST,
+        'http://localhost',
+    ]);
+    return validOrigins.has(origin);
 }
 
 function localSettingsOnly(req, _res, next) {
     const port = req.socket.localPort;
-    const host = LOOPBACK_HOST + (port === 80 ? '' : ':' + port);
+    const portSuffix = port === 80 ? '' : ':' + port;
+    const host = req.get('host')?.toLowerCase();
+    const validHosts = new Set([LOOPBACK_HOST + portSuffix, 'localhost' + portSuffix]);
     const site = req.get('sec-fetch-site');
-    if (req.socket.remoteAddress !== LOOPBACK_HOST || req.get('host') !== host
+    if (req.socket.remoteAddress !== LOOPBACK_HOST || !host || !validHosts.has(host)
         || (site && site !== 'same-origin' && site !== 'none')) return next(appError('LOCAL_ONLY'));
     next();
 }

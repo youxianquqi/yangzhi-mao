@@ -20,7 +20,6 @@ test('三个示范插件从白名单联动，模型断流不提交，停用回�
     });
 
     const dataDir = await mkdtemp(join(tmpdir(), 'write-plugin-combo-'));
-    t.after(() => rm(dataDir, { recursive: true, force: true }));
     const plugins = {
         'story-clues': { enabled: true },
         'persona-guard': { enabled: true, config: { persona: '旅人手持纸灯。', noRepetition: false } },
@@ -33,8 +32,10 @@ test('三个示范插件从白名单联动，模型断流不提交，停用回�
     const server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
     t.after(async () => {
+        server.closeAllConnections();
         await new Promise(resolve => server.close(resolve));
         await kernel.dispose();
+        await rm(dataDir, { recursive: true, force: true });
     });
     const origin = 'http://127.0.0.1:' + server.address().port;
     const fetchLocal = (path, method = 'GET', body) => fetch(origin + path, {

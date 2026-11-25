@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "desktop-local",
+  "description": "Only the bundled pill and reply bubble may invoke narrow native UI actions and read the in-memory reply preview.",
+  "windows": ["pill", "latest-bubble"],
+  "permissions": ["allow-desktop-action", "allow-desktop-snapshot"]
+}

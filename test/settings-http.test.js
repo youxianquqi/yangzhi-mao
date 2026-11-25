@@ -32,6 +32,8 @@ test('settings keep the localhost boundary, redact keys and switch model histori
     ]) {
         assert.equal(await api.rawStatus('/api/settings', headers), 403);
     }
+    const localPort = new URL(api.origin).port;
+    assert.equal(await api.rawStatus('/api/settings', { Host: 'localhost:' + localPort }), 200);
     assert.equal((await api.request('/api/settings/model', { method: 'PUT', body: '{}' })).status, 415);
     const outside = await api.json('/api/settings/model/test', 'POST', {
         preset: 'deepseek', baseUrl: 'https://other.invalid', model: 'fake', apiKey: secret,
@@ -66,34 +68,42 @@ test('settings keep the localhost boundary, redact keys and switch model histori
 
 test('safe mode exposes settings but never re-enables plugins; normal mode can hot toggle built-ins only', async t => {
     const dataDir = await mkdtemp(join(tmpdir(), 'write-safe-settings-'));
-    t.after(() => rm(dataDir, { recursive: true, force: true }));
-    await writeFile(join(dataDir, 'plugins.json'), JSON.stringify({
-        plugins: { 'story-clues': { enabled: true }, 'persona-guard': { enabled: false, config: { persona: '保留配置' } } },
-    }));
-    const safe = await openRuntime(t, { dataDir, env: { SAFE_MODE: '1' } });
-    const initial = await safe.request('/api/settings').then(res => res.json());
-    assert.equal(initial.safeMode, true);
-    assert.equal(initial.plugins.find(item => item.id === 'story-clues').active, false);
-    assert.deepEqual(await safe.request('/api/plugins/ui').then(res => res.json()), []);
-    assert.deepEqual(await safe.request('/api/plugins/ui/defaults').then(res => res.json()), []);
-    assert.equal((await safe.json('/api/settings/plugins/story-clues', 'PUT', { enabled: false })).status, 200);
-    assert.equal((await safe.json('/api/settings/plugins/persona-guard', 'PUT', { enabled: true })).status, 200);
-    assert.deepEqual(await safe.request('/api/plugins/ui').then(res => res.json()), []);
+    try {
+        await writeFile(join(dataDir, 'plugins.json'), JSON.stringify({
+            plugins: { 'story-clues': { enabled: true }, 'persona-guard': { enabled: false, config: { persona: '保留配置' } } },
+        }));
+        const safe = await openRuntime(t, { dataDir, env: { SAFE_MODE: '1' } });
+        const initial = await safe.request('/api/settings').then(res => res.json());
+        assert.equal(initial.safeMode, true);
+        assert.equal(initial.plugins.find(item => item.id === 'story-clues').active, false);
+        assert.deepEqual(await safe.request('/api/plugins/ui').then(res => res.json()), []);
+        assert.deepEqual(await safe.request('/api/plugins/ui/defaults').then(res => res.json()), []);
+        assert.equal((await safe.json('/api/settings/plugins/story-clues', 'PUT', { enabled: false })).status, 200);
+        assert.equal((await safe.json('/api/settings/plugins/persona-guard', 'PUT', { enabled: true })).status, 200);
+        assert.deepEqual(await safe.request('/api/plugins/ui').then(res => res.json()), []);
 
-    const normal = await openRuntime(t, { dataDir, env: {} });
-    const unknown = await normal.json('/api/settings/plugins/local-unreviewed', 'PUT', { enabled: true });
-    assert.equal(unknown.status, 404);
-    const before = await normal.request('/api/settings').then(res => res.json());
-    assert.equal(before.plugins.find(item => item.id === 'persona-guard').active, true);
-    assert.equal(before.plugins.find(item => item.id === 'story-clues').active, false);
-    assert.equal((await normal.json('/api/settings/plugins/story-clues', 'PUT', { enabled: true })).status, 200);
-    assert.ok((await normal.request('/api/plugins/ui').then(res => res.json())).some(item => item.pluginId === 'story-clues'));
-    assert.equal((await normal.json('/api/settings/plugins/story-clues', 'PUT', { enabled: false })).status, 200);
-    assert.deepEqual(await normal.request('/api/plugins/ui').then(res => res.json()), []);
-    const { plugins } = JSON.parse(await readFile(join(dataDir, 'plugins.json'), 'utf8'));
-    assert.equal(plugins['story-clues'].enabled, false);
-    assert.equal(plugins['persona-guard'].config.persona, '保留配置');
-    assert.ok(!Object.hasOwn(plugins, 'local-unreviewed'));
+        const normal = await openRuntime(t, { dataDir, env: {} });
+        const unknown = await normal.json('/api/settings/plugins/local-unreviewed', 'PUT', { enabled: true });
+        assert.equal(unknown.status, 404);
+        const before = await normal.request('/api/settings').then(res => res.json());
+        assert.equal(before.plugins.find(item => item.id === 'persona-guard').active, true);
+        assert.equal(before.plugins.find(item => item.id === 'story-clues').active, false);
+        assert.equal((await normal.json('/api/settings/plugins/story-clues', 'PUT', { enabled: true })).status, 200);
+        assert.ok((await normal.request('/api/plugins/ui').then(res => res.json())).some(item => item.pluginId === 'story-clues'));
+        assert.equal((await normal.json('/api/settings/plugins/story-clues', 'PUT', { enabled: false })).status, 200);
+        assert.deepEqual(await normal.request('/api/plugins/ui').then(res => res.json()), []);
+
+        assert.equal((await normal.json('/api/settings/plugins/agent-codex', 'PUT', { enabled: true })).status, 200);
+        const settingsAfterCodex = await normal.request('/api/settings').then(res => res.json());
+        assert.equal(settingsAfterCodex.activeAgent, 'codex');
+        assert.equal((await normal.json('/api/settings/plugins/agent-codex', 'PUT', { enabled: false })).status, 200);
+        const { plugins } = JSON.parse(await readFile(join(dataDir, 'plugins.json'), 'utf8'));
+        assert.equal(plugins['story-clues'].enabled, false);
+        assert.equal(plugins['persona-guard'].config.persona, '保留配置');
+        assert.ok(!Object.hasOwn(plugins, 'local-unreviewed'));
+    } finally {
+        t.after(() => rm(dataDir, { recursive: true, force: true }));
+    }
 });
 
 test('onboarding treats an environment key or an active alternate adapter as configured', async t => {
@@ -132,9 +142,39 @@ test('enabling the built-in importer exposes its toolbar component and only regi
     assert.equal((await api.request(asset + 'card.js')).status, 404);
 });
 
+test('the built-in memory prompt is announced and hot toggle restores the default wire prompt', async t => {
+    const requests = [];
+    const api = await openRuntime(t, { env: { DEEPSEEK_API_KEY: 'mock-key' }, modelFetch: async (_url, init) => {
+        requests.push(JSON.parse(init.body));
+        return new Response(frame(delta('收到。', 'stop')) + frame('[DONE]'), { headers: contentType });
+    } });
+    const findMemory = settings => settings.plugins.find(row => row.id === 'memory-v1');
+    const getMemory = () => api.request('/api/settings').then(res => res.json()).then(findMemory);
+    const toggle = enabled => api.json('/api/settings/plugins/memory-v1', 'PUT', { enabled }).then(async res => {
+        assert.equal(res.status, 200);
+        return findMemory(await res.json());
+    });
+    const before = await getMemory();
+    assert.equal(before.toggleable, true);
+    assert.equal(before.active, false);
+    assert.deepEqual(before.overrides, ['promptBuilder']);
+    assert.equal((await toggle(true)).active, true);
+
+    const role = await api.json('/api/characters', 'POST', { name: '接待猫', description: '引导员' }).then(res => res.json());
+    const path = '/api/characters/' + role.id + '/messages';
+    assert.equal((await api.json(path, 'POST', { message: '你好。' })).status, 200);
+    assert.ok(requests[0].max_tokens > 0);
+    assert.equal((await toggle(false)).active, false);
+    assert.equal((await api.json(path, 'POST', { message: '继续。' })).status, 200);
+    assert.equal(requests[1].max_tokens, undefined);
+    assert.ok(requests[1].messages.some(message => message.role === 'user' && message.content === '你好。'));
+    assert.equal((await api.json(path, 'POST', { message: '旧视点', memory: { viewpoint: 1 } })).status, 400);
+    assert.equal(requests.length, 2);
+});
+
 async function openRuntime(t, options = {}) {
+    const ownDataDir = !options.dataDir;
     const dataDir = options.dataDir ?? await mkdtemp(join(tmpdir(), 'write-settings-http-'));
-    if (!options.dataDir) t.after(() => rm(dataDir, { recursive: true, force: true }));
     const { app, kernel } = await createRuntime({ dataDir, env: {}, logger: { error() {} }, ...options });
     const server = app.listen(0, '127.0.0.1');
     await once(server, 'listening');
@@ -144,11 +184,12 @@ async function openRuntime(t, options = {}) {
             server.closeAllConnections();
         });
         await kernel.dispose();
+        if (ownDataDir) await rm(dataDir, { recursive: true, force: true });
     });
     const origin = 'http://127.0.0.1:' + server.address().port;
     const request = (path, options) => fetch(origin + path, { signal: AbortSignal.timeout(5000), ...options });
     return {
-        dataDir, request,
+        dataDir, request, origin,
         rawStatus: (path, headers) => new Promise((resolve, reject) => {
             const req = requestHttp(origin + path, { headers }, res => {
                 res.resume();

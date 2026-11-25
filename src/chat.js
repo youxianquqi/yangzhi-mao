@@ -7,7 +7,8 @@ import { LIMITS } from './config.js';
 import { createCharacterLock } from './character-lock.js';
 import { appError } from './errors.js';
 import { archivedCount, shardIndex, timelineCount, timelineReader } from './history-archive.js';
-import { normalizeCharacterId, normalizeThreadId } from './storage.js';
+import { listCharacterSummaries, normalizeCharacterId, normalizeThreadId } from './storage.js';
+import { isObject } from './validate.js';
 
 /** @typedef {import('./kernel.js').Kernel} Kernel */
 /** @typedef {import('./storage.js').CharacterRecord} CharacterRecord */
@@ -18,14 +19,21 @@ import { normalizeCharacterId, normalizeThreadId } from './storage.js';
 /** @typedef {import('./agents/adapter.js').AgentRequest} AgentRequest */
 /** @typedef {import('./agents/adapter.js').AgentAdapter} AgentAdapter */
 /** @typedef {import('./agents/adapter.js').AgentService} AgentService */
+/** @typedef {import('./agents/adapter.js').AgentResult} AgentResult */
 /** @typedef {import('./history-archive.js').ArchiveChanges} ArchiveChanges */
 /** @typedef {ReturnType<typeof timelineReader>} TimelineReader */
 /** @typedef {{signal?: AbortSignal, onStart: () => void, onDelta: (text: string) => void}} StreamOptions */
 /** @typedef {CharacterRecord & {threadId: string, threadName: string, revision: string, total: number}} ThreadView */
 /** @typedef {{id:string,name:string,updatedAt:string,messageCount:number}} ThreadSummary */
 /** @typedef {{messages:Message[],start:number,total:number,revision:string}} MessagePage */
+/** @typedef {(saved:CharacterRecord|ThreadRecord)=>Promise<void>} AfterSave */
+/** @typedef {{afterSave:AfterSave, signal?:AbortSignal}} CommitPlan */
 
 const defaultThreadName = '默认剧情线';
+
+function unavailableViewpoint() {
+    return appError('INVALID_INPUT', { message: '当前模型未启用可控记忆视点。' });
+}
 
 /** @param {{dataDir: string, kernel: Kernel}} options */
 export async function createChatService({ dataDir, kernel }) {
@@ -36,7 +44,7 @@ export async function createChatService({ dataDir, kernel }) {
 
     /**
      * @param {string} id @param {string|undefined} threadId
-     * @param {(session:Conversation, role:CharacterRecord, threadId:string, agent:AgentService, history:TimelineReader, changes:ArchiveChanges) => unknown} change
+     * @param {(session:CharacterRecord|ThreadRecord, role:CharacterRecord, threadId:string, agent:AgentService, history:TimelineReader, changes:ArchiveChanges, revisionId:string) => CommitPlan|Promise<CommitPlan>} change
      * @param {AbortSignal} [signal] @returns {Promise<ThreadView>}
      */
     async function update(id, threadId, change, signal) {
@@ -55,13 +63,16 @@ export async function createChatService({ dataDir, kernel }) {
             /** @type {ArchiveChanges} */
             const changes = {};
             assertConnected(signal);
-            await change(record, role, threadKey, agent, history, changes);
-            assertConnected(signal);
+            const revisionId = randomUUID();
+            const commit = await change(record, role, threadKey, agent, history, changes, revisionId);
+            const commitSignal = commit.signal ?? signal;
+            assertConnected(commitSignal);
             record.updatedAt = new Date().toISOString();
-            record.revisionId = randomUUID();
+            record.revisionId = revisionId;
             const saved = threadKey === key
-                ? await store.characters.save(/** @type {CharacterRecord} */ (record), signal, changes)
-                : await store.threads.save(key, /** @type {ThreadRecord} */ (record), signal, changes);
+                ? await store.characters.save(/** @type {CharacterRecord} */(record), commitSignal, changes)
+                : await store.threads.save(key, /** @type {ThreadRecord} */(record), commitSignal, changes);
+            await commit.afterSave(saved || record);
             return threadView(role, saved || record, threadKey);
         } finally {
             await release();
@@ -75,36 +86,69 @@ export async function createChatService({ dataDir, kernel }) {
     async function send(id, threadId, body, signal, stream, replace = false) {
         const fields = recordInput(body);
         const inputText = replace ? '' : field(fields.message, '消息', LIMITS.messageLength, true);
-        const record = await update(id, threadId, async (session, role, threadKey, agent, history, changes) => {
-            checkRevision(session, fields.revision, replace);
-            let message = inputText;
-            if (replace) message = await rewindForRegeneration(session, history, changes);
-            const { id: characterId, name, description, greeting } = role;
-            const { sessionId } = session;
-            const env = {
-                characterId, threadId: threadKey, character: { name, description, greeting }, message, sessionId, signal,
-                stateless: agent.stateless === true,
-            };
-
-            stream?.onStart();
-            const context = await kernel.collectContext(env);
-            assertConnected(signal);
-            /** @type {AgentRequest} */
-            const input = {
-                cwd, character: env.character, message, sessionId, signal,
-                history: structuredClone(session.messages.slice(-LIMITS.historyMessages)), context,
-            };
-            const result = await runTurn(agent.run, input, stream && (text => {
-                stream.onDelta(text);
-                void kernel.emit('onDelta', { characterId, threadId: threadKey, text });
-            }));
-            assertConnected(signal);
-            assertReply(result, sessionId);
-            session.sessionId = result.sessionId;
-            session.messages.push({ role: 'user', text: message }, { role: 'assistant', text: result.reply });
-        }, signal);
-        void kernel.emit('afterTurn', { characterId: record.id, threadId: record.threadId, sessionId: record.sessionId });
-        return record;
+        // Plugins may correlate preparation and commit by revision; abort the turn signal on every exit.
+        const lifetime = new AbortController();
+        const turnSignal = signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal;
+        try {
+            return await update(id, threadId, async (session, role, threadKey, agent, history, changes, revisionId) => {
+                checkRevision(session, fields.revision, replace);
+                const message = replace ? await rewindForRegeneration(session, history, changes) : inputText;
+                const { id: characterId, name, description, greeting } = role;
+                const { sessionId } = session;
+                const character = { name, description, greeting };
+                const env = {
+                    characterId, threadId: threadKey, character, message, sessionId,
+                    signal: turnSignal, stateless: agent.stateless === true,
+                };
+                const position = timelineCount(session);
+                // Defer cloning prefix so promptBuilder does not clone it twice; fallback agents still get an isolated copy.
+                const prefix = session.messages.slice(-LIMITS.historyMessages);
+                const transport = env.stateless && agent.promptTransport;
+                if (fields.memory !== undefined && (!transport || !kernel.inject('promptBuilder'))) throw unavailableViewpoint();
+                stream?.onStart();
+                const contributions = await kernel.collectContext(env);
+                assertConnected(turnSignal);
+                const prepared = transport ? await kernel.preparePrompt({
+                    characterId, threadId: threadKey, character, message, sessionId, signal: turnSignal,
+                    provider: agent.id, model: transport.model, position, revisionId, regenerate: replace,
+                    options: /** @type {import('./storage.js').JsonValue|undefined} */ (fields.memory),
+                    history: prefix, contributions,
+                }, lifetime.signal, agent.analyze) : undefined;
+                if (fields.memory !== undefined && !prepared) throw unavailableViewpoint();
+                const requestSignal = prepared?.signal ?? turnSignal;
+                assertConnected(requestSignal);
+                /** @type {AgentRequest} */
+                const input = {
+                    cwd, character, message, sessionId, signal: requestSignal,
+                    history: prepared ? [] : structuredClone(prefix), context: prepared ? [] : contributions,
+                    ...(prepared ? { preparedPrompt: prepared.prompt } : {}),
+                };
+                const result = await runTurn(agent.run, input, stream && (text => {
+                    stream.onDelta(text);
+                    void kernel.emit('onDelta', { characterId, threadId: threadKey, text });
+                }));
+                assertConnected(requestSignal);
+                assertReply(result, sessionId);
+                session.sessionId = result.sessionId;
+                const assistantReply = result.reply;
+                session.messages.push({ role: 'user', text: message }, { role: 'assistant', text: assistantReply });
+                return {
+                    signal: requestSignal,
+                    async afterSave(saved) {
+                        await kernel.emit('afterTurn', withProvider({
+                            characterId, threadId: threadKey, sessionId: session.sessionId, revisionId, position, regenerate: replace,
+                            userText: message, assistantReply, timestamp: saved.updatedAt,
+                        }, agent.id));
+                        void kernel.emit('onReplyGenerated', {
+                            characterId, threadId: threadKey,
+                            reply: { revisionId, characters: [...assistantReply].length }
+                        });
+                    },
+                };
+            }, turnSignal);
+        } finally {
+            lifetime.abort();
+        }
     }
 
     /** @param {string} id @param {string} [threadId] */
@@ -126,14 +170,13 @@ export async function createChatService({ dataDir, kernel }) {
 
     /** @param {string} id @param {string} [threadId] @param {AbortSignal} [signal] */
     async function reset(id, threadId, signal) {
-        const record = await update(id, threadId, (session, _role, _thread, _agent, _history, changes) => {
+        return update(id, threadId, (session, role, threadKey, _agent, _history, changes) => {
             changes.prune = !!session.archive?.length;
             delete session.archive;
             session.messages = [];
             session.sessionId = null;
+            return { afterSave: () => kernel.emit('onSessionReset', withProvider({ characterId: role.id, threadId: threadKey, sessionId: null }, session.provider)) };
         }, signal);
-        void kernel.emit('onSessionReset', { characterId: record.id, threadId: record.threadId, sessionId: null });
-        return record;
     }
 
     /** @template T @param {string} key @param {(role:CharacterRecord, store:StorageService) => Promise<T>} change @returns {Promise<T>} */
@@ -146,8 +189,7 @@ export async function createChatService({ dataDir, kernel }) {
     }
 
     return {
-        listCharacters: async () => (await kernel.inject('storage').characters.list())
-            .map(({ id, name, updatedAt }) => ({ id, name, updatedAt }))
+        listCharacters: async () => (await listCharacterSummaries(kernel.inject('storage').characters))
             .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
         /** @param {unknown} body @returns {Promise<CharacterRecord>} */
         createCharacter: async body => {
@@ -157,6 +199,7 @@ export async function createChatService({ dataDir, kernel }) {
                 provider: kernel.inject('agent').id, inactiveSessions: {}, revisionId: randomUUID(), updatedAt: new Date().toISOString(),
             };
             await store.characters.save(record);
+            void kernel.emit('onCharacterStateChanged', { characterId: record.id, state: { kind: 'created' } });
             return record;
         },
         getCharacter: get,
@@ -169,6 +212,7 @@ export async function createChatService({ dataDir, kernel }) {
                 const { characters } = kernel.inject('storage');
                 const record = await characters.get(key);
                 await characters.save({ ...record, ...fields, updatedAt: new Date().toISOString() });
+                void kernel.emit('onCharacterStateChanged', { characterId: key, state: { kind: 'updated' } });
             } finally { await release(); }
             return get(key);
         },
@@ -183,6 +227,9 @@ export async function createChatService({ dataDir, kernel }) {
                 await store.characters.delete(role.id);
                 // Removing the role commits deletion. Unreachable files may remain only on cleanup failure.
                 await Promise.allSettled(ids.map(key => store.threads.delete(role.id, key)));
+                await Promise.all((role.defaultThreadDeleted ? ids : [role.id, ...ids]).map(threadId =>
+                    kernel.emit('onThreadMutated', { kind: 'delete-character', characterId: role.id, threadId })));
+                void kernel.emit('onCharacterStateChanged', { characterId: role.id, state: { kind: 'deleted' } });
             } finally {
                 await Promise.all(held.map(release => release()));
             }
@@ -234,6 +281,7 @@ export async function createChatService({ dataDir, kernel }) {
                             revisionId: randomUUID(), updatedAt: new Date().toISOString(),
                         }, undefined, { prune: true });
                     }
+                    await kernel.emit('onThreadMutated', { kind: 'delete-thread', characterId: role.id, threadId: target });
                 } finally { await release(); }
             });
         },
@@ -264,14 +312,17 @@ export async function createChatService({ dataDir, kernel }) {
         /** @param {string} id @param {string} threadId @param {unknown} body @param {AbortSignal} [signal] @param {StreamOptions} [stream] */
         sendThreadMessage: (id, threadId, body, signal, stream) => send(id, threadId, body, signal, stream),
         /** @param {string} id @param {string} threadId @param {unknown} index @param {unknown} body @param {AbortSignal} [signal] */
-        editMessage: (id, threadId, index, body, signal) => update(id, threadId, async (session, _role, _thread, _agent, history, changes) => {
+        editMessage: (id, threadId, index, body, signal) => update(id, threadId, async (session, role, threadKey, _agent, history, changes, revisionId) => {
             const fields = recordInput(body);
             checkRevision(session, fields.revision);
             const ordinal = messageIndex(session, index);
             const archived = archivedCount(session);
+            /** @type {Message} */
+            let edited;
             if (ordinal >= archived) {
                 const current = session.messages[ordinal - archived];
-                current.text = editedText(current, fields.text);
+                edited = { ...current, text: editedText(current, fields.text) };
+                session.messages[ordinal - archived] = edited;
             } else {
                 const refs = session.archive ?? [];
                 const shard = shardIndex(refs, ordinal);
@@ -279,18 +330,29 @@ export async function createChatService({ dataDir, kernel }) {
                 if (!messages) throw appError('STORAGE_ERROR');
                 const offset = ordinal - (refs[shard - 1]?.end ?? 0);
                 const current = messages[offset];
+                edited = { ...current, text: editedText(current, fields.text) };
                 changes.replace = {
                     id: refs[shard].id,
-                    messages: messages.map((message, number) => number === offset ? { ...current, text: editedText(current, fields.text) } : message),
+                    messages: messages.map((message, number) => number === offset ? edited : message),
                 };
             }
             session.sessionId = null;
+            return {
+                afterSave: saved => kernel.emit('onThreadMutated', Object.defineProperties(withProvider({
+                    kind: 'edit', characterId: role.id, threadId: threadKey, index: ordinal,
+                }, session.provider), {
+                    revisionId: { value: revisionId }, timestamp: { value: saved.updatedAt },
+                    message: { value: Object.freeze({ role: edited.role, text: edited.text }) },
+                }))
+            };
         }, signal),
         /** @param {string} id @param {string} threadId @param {unknown} index @param {unknown} revision @param {AbortSignal} [signal] */
-        truncateMessages: (id, threadId, index, revision, signal) => update(id, threadId, async (session, _role, _thread, _agent, history, changes) => {
+        truncateMessages: (id, threadId, index, revision, signal) => update(id, threadId, async (session, role, threadKey, _agent, history, changes) => {
             checkRevision(session, revision);
-            await keepPrefix(session, messageIndex(session, index), history, changes);
+            const ordinal = messageIndex(session, index);
+            await keepPrefix(session, ordinal, history, changes);
             session.sessionId = null;
+            return { afterSave: () => kernel.emit('onThreadMutated', withProvider({ kind: 'truncate', characterId: role.id, threadId: threadKey, index: ordinal }, session.provider)) };
         }, signal),
         /** @param {string} id @param {string} threadId @param {unknown} body @param {AbortSignal} [signal] @param {StreamOptions} [stream] */
         regenerate: (id, threadId, body, signal, stream) => send(id, threadId, body, signal, stream, true),
@@ -437,8 +499,7 @@ function assertReply(result, sessionId) {
 
 /** @param {unknown} input @returns {Record<string, unknown>} */
 function recordInput(input) {
-    if (!input || typeof input !== 'object' || Array.isArray(input)) return {};
-    return /** @type {Record<string, unknown>} */ (input);
+    return isObject(input) ? input : {};
 }
 
 /** @param {unknown} body */
@@ -482,4 +543,10 @@ async function runTurn(agent, input, onDelta) {
     const result = await agent(input);
     if (typeof result?.reply === 'string') preview(result.reply);
     return result;
+}
+
+/** @template {object} E @param {E} event @param {string} provider @returns {E} */
+function withProvider(event, provider) {
+    // Keep enumerable fields compatible while exposing the active provider read-only.
+    return Object.defineProperty(event, 'provider', { value: provider });
 }
