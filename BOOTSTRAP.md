@@ -1,31 +1,125 @@
-# 养只猫：Agent 接入与离线自检
+# 《养只猫》快速接入指南（Claude Code · 3 分钟本地 stdio）
 
-这是一份给本机 Agent 的初始化清单。从可信的 Write 源码目录执行；不需要 Rust、前端构建器或模型密钥来验证 MCP。
+本指南帮助你用 **Claude Code** 直接连接本机《养只猫》的 stdio MCP 服务（复用你已有的 Claude Code 订阅，与桌面端共享同一本机 `DATA_DIR` 与 `Memory Core`）。
 
-1. **检查工具链。** 在仓库根目录运行 `node --version` 和 `npm --version`，要求 Node.js 22 或更高版本。若缺少 Node、需要提权或需要改变系统配置，请先说明原因并交给用户确认。
-2. **按锁文件安装并校验。** 有 npm 缓存时运行 `npm ci --offline`。若缺少缓存，先征得用户同意联网，再运行 `npm ci`；不要替换锁文件或添加依赖。执行 `npm run check`、`npm test`，两者均应在断网时通过。
-3. **选定数据目录。** `DATA_DIR` 应指向本机、当前用户可写的可信绝对路径。源码版默认使用项目的 `data/`，Windows 桌面安装版默认使用 `%LOCALAPPDATA%\local.write.yangzhimao\data`；请将环境变量展开成绝对路径写进宿主配置。MCP 启动时会初始化所需目录，不必手造空 JSON。共享已有存档前先向用户确认路径；不要清空、覆盖或复制对话、插件文件及密钥。用于自检时优先使用单独的空目录。
-4. **为宿主添加本地 stdio 服务。** 在 Codex、Claude Code 或 Gemini CLI 的 MCP 设置中，添加名为 `write` 的服务并选择 stdio。以下是配置要素；由宿主使用自己的 JSON/TOML 格式保存。文件路径改为上一步确认的实际绝对路径，不要把密钥放进配置。
+> 多宿主扩展配置（如 Codex、Antigravity 等）将在后续阶段补充；当前优先确保 Claude Code 一套配置即贴即用。
 
-   ```json
-   {
-     "command": "node",
-     "args": ["C:/Code/Write/mcp/server.mjs"],
-     "env": { "DATA_DIR": "C:/Users/you/AppData/Local/local.write.yangzhimao/data" }
-   }
+---
+
+## 第一步：确认本机运行环境（1 分钟）
+
+1. **确认 Node.js 26 LTS**
+   在终端查看版本与可执行文件路径（建议记录绝对路径，避免 GUI/IDE 找不到 `node`）：
+   - Windows (PowerShell):
+     ```powershell
+     node -v
+     (Get-Command node).Source
+     ```
+     典型路径：`C:/Program Files/nodejs/node.exe`（在 JSON 配置中请使用正斜杠 `/` 或双反斜杠 `\\`）。
+   - macOS / Linux:
+     ```bash
+     node -v
+     which node
+     ```
+     典型路径：`/usr/local/bin/node` 或 `/opt/homebrew/bin/node`。
+   要求 Node.js 版本满足 `package.json` 中的 `>=26.0.0`。
+
+2. **安装项目依赖**
+   在仓库根目录执行：
+   ```bash
+   npm ci
    ```
+   （离线缓存可用时可执行 `npm ci --offline`。）
 
-   让宿主直接启动 `node`，不要添加 shell 管道或在 stdout 打印日志。`npm run mcp --silent` 可在源码目录手动启动；普通 `npm run mcp` 的 npm 启动提示不属于协议，请勿把它接到宿主的 stdio。若需要编辑宿主全局配置或授予工具权限，先向用户确认。这个 MCP 不启动 HTTP，也不要通过代理暴露给网络。
-5. **验证连通。** 让宿主连接 `write` 并调用 `list_characters`；空目录返回空角色列表也是成功。不想改宿主配置时，可在仓库根目录用 PowerShell 验证握手与五个工具的发现：
+3. **选定 `DATA_DIR` 绝对路径**
+   `DATA_DIR` 必须是本机、当前用户可写的可信目录绝对路径（首次启动会自动初始化所需目录与 `memory/memory.sqlite`，无需手动建库）：
+   - 源码本地直连常用：`<你的仓库绝对路径>/data`（例如 `F:/Code/Write/data`）
+   - 若与桌面端共享存档：指向桌面端同一 `DATA_DIR` 绝对路径（Windows 常见为 `C:/Users/<你的用户名>/AppData/Local/local.write.yangzhimao/data`）
 
-   ```powershell
-   @'
-   {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"offline-check","version":"1"}}}
-   {"jsonrpc":"2.0","method":"notifications/initialized"}
-   {"jsonrpc":"2.0","id":2,"method":"tools/list"}
-   '@ | node .\mcp\server.mjs
-   ```
+---
 
-   异步 `tools/call` 由宿主或离线测试发出；要等到响应再关闭 stdin。
+## 第二步：配置 Claude Code 连接 stdio MCP（1 分钟）
 
-`list_characters`、`get_character` 和用户授权的角色卡导入不要求启用插件。`recall_context` 和 `propose_memory` 要求同一 `DATA_DIR` 在桌面设置中显式启用「经历记忆」(`memory-v1`)；`SAFE_MODE=1` 时不启用记忆工具。桌面和 MCP 可以共享同一数据目录，不需要再启动第二个桌面/浏览器后端。备份或迁移时先退出两个入口。MCP 本身不发起网络或模型请求，但宿主若使用在线模型，工具响应可能进入该模型的上下文；共享私有存档前请用户确认宿主的处理边界。Agent 接入后的使用规则见 [SKILL.md](SKILL.md)。
+> **重要**：请配置 Claude Code **直接调用 Node 26 启动 `src/mcp/server.ts`**，**不要**填 `npm run mcp`（npm 自身的控制台提示会写入 `stdout` 从而破坏 MCP JSON-RPC 帧协议；`npm run mcp` 仅用于手动排查）。
+
+### 方式 A：项目级 `.mcp.json`（推荐，即贴即用）
+
+在你的工作目录（或本仓库根目录）创建/编辑 `.mcp.json`，将下列路径替换为你的实际绝对路径：
+
+**Windows 示例**：
+```json
+{
+  "mcpServers": {
+    "write": {
+      "command": "C:/Program Files/nodejs/node.exe",
+      "args": [
+        "--experimental-strip-types",
+        "F:/Code/Write/src/mcp/server.ts"
+      ],
+      "env": {
+        "DATA_DIR": "F:/Code/Write/data"
+      }
+    }
+  }
+}
+```
+
+**macOS / Linux 示例**：
+```json
+{
+  "mcpServers": {
+    "write": {
+      "command": "/usr/local/bin/node",
+      "args": [
+        "--experimental-strip-types",
+        "/path/to/Write/src/mcp/server.ts"
+      ],
+      "env": {
+        "DATA_DIR": "/path/to/Write/data"
+      }
+    }
+  }
+}
+```
+
+### 方式 B：用 Claude Code CLI 一条命令写入
+
+```bash
+claude mcp add-json write '{"command":"C:/Program Files/nodejs/node.exe","args":["--experimental-strip-types","F:/Code/Write/src/mcp/server.ts"],"env":{"DATA_DIR":"F:/Code/Write/data"}}'
+```
+（macOS / Linux 请把其中的 Node 与仓库/`DATA_DIR` 路径改为本机绝对路径。）
+
+---
+
+## 第三步：加载 `SKILL.md` 并验证连通（1 分钟）
+
+1. **加载行为规范**：
+   - 若在仓库目录启动 Claude Code，可直接在对话中要求其先读取仓库根目录的 [SKILL.md](SKILL.md)；
+   - 若在其他目录使用，可将 [SKILL.md](SKILL.md) 复制到 `~/.claude/skills/write-cat-companion/SKILL.md` 供全局复用。
+2. **验证连通**：
+   在 Claude Code 中输入：
+   > 请调用 `write` MCP 的 `get_runtime_status` 和 `list_characters` 检查当前状态。
+   若返回 `status: "ready"`、`protocol: "mcp-stdio"` 与角色列表（空目录返回 `characters: []` 即正常），说明接入完成。
+
+---
+
+## 本机隐私边界
+
+- **零监听网络端口**：本 MCP 服务仅通过本机 `stdio` 与宿主通信，不启动 HTTP 服务，也不应通过反向代理暴露给局域网或公网。
+- **密钥与路径隔离**：`DATA_DIR/secrets.json`（桌面端保存的模型密钥，Unix `0o600`）绝不会被 MCP 工具读取、写入或返回；MCP 错误输出与 `stderr` 诊断均会脱敏本地路径、堆栈与密钥特征。
+- **可控安全模式**：在 `env` 中设置 `"SAFE_MODE": "1"` 可开启安全模式标记（可通过 `get_runtime_status` 的 `safeMode` 字段核对）。
+- **出站责任边界**：MCP 进程自身不主动请求云端模型，但 Claude Code 会把工具返回的角色设定、对话片段与召回记忆送入你选择的模型上下文；若 `DATA_DIR` 含私密对话，请仅在信任当前模型宿主的前提下接入。
+
+---
+
+## 停机整目录备份与恢复
+
+所有持久化状态统一收敛在同一个 `DATA_DIR` 中（包含 `instance.json`、`characters/`、`threads/`、`archives/`、`memory/memory.sqlite` 及 `-wal`/`-shm`、`locks/`、`secrets.json`、`plugins.json`）：
+
+1. **备份前务必完全停机**：
+   - 先退出桌面端应用，并退出已连接该 `DATA_DIR` 的 Claude Code / MCP 会话（`server.ts` 会在收到 `SIGINT` / `SIGTERM` 或 `stdin` 关闭时排空在途请求并安全关闭 SQLite 连接）。
+2. **整目录冷备份**：
+   - 完整复制整个 `DATA_DIR` 目录（例如复制到 `DATA_DIR_backup_YYYYMMDD/`）。
+   - **切勿**在运行中单独拷贝 `memory.sqlite` 而漏掉 `memory.sqlite-wal` / `memory.sqlite-shm`，也不要只备份 `characters/` 而漏掉 `instance.json` 或 `memory/`。
+3. **整目录恢复**：
+   - 先停机，再将完整备份目录整体还原到目标 `DATA_DIR`；不要把不同时间点备份的 `characters/` 与 `memory/` 混拼，否则可能触发 `STORE_INSTANCE_MISMATCH` 或历史对账异常。

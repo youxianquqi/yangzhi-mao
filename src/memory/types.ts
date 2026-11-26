@@ -1,0 +1,374 @@
+import type {
+  BranchRecord,
+  DegradedReason,
+  EdgeClass,
+  ExperienceEventType,
+  HostHead,
+  InvalidationReason,
+  LongTermScope,
+  OriginKind,
+  RelationKind,
+  StoredMessage,
+  StructuredProfile,
+  SubjectRole,
+  TargetStatus,
+} from '../persistence/types.ts';
+
+export type {
+  BranchRecord,
+  DegradedReason,
+  EdgeClass,
+  ExperienceEventType,
+  HostHead,
+  InvalidationReason,
+  LongTermScope,
+  OriginKind,
+  RelationKind,
+  StoredMessage,
+  StructuredProfile,
+  SubjectRole,
+  TargetStatus,
+};
+
+export interface Experience {
+  id: string;
+  branchId: string;
+  originKind: OriginKind;
+  sourceActor: string;
+  subject: SubjectRole;
+  eventType: ExperienceEventType;
+  quote: string;
+  topic: string | null;
+  targetStatus: TargetStatus | null;
+  hostGeneration: number | null;
+  hostMid: string | null;
+  hostPosition: number | null;
+  occurredAt: number;
+  knownAtUser: number | null;
+  knownAtCat: number | null;
+  realTimeMs: number;
+  authEpoch: number;
+  longTermScope: LongTermScope;
+  createdVersion: number;
+  invalidated: boolean;
+  invalidatedVersion: number | null;
+  invalidatedReason: InvalidationReason | null;
+}
+
+export interface ExperienceEdge {
+  fromExpId: string;
+  toExpId: string;
+  edgeClass: EdgeClass;
+  relationKind: RelationKind;
+  witnessGroup: number;
+  createdVersion: number;
+}
+
+export type ProposalAction = 'record' | 'commitment' | 'cancel' | 'fulfill' | 'correct' | 'link';
+
+export interface Proposal {
+  action: ProposalAction;
+  targetId: string | null;
+  evidenceQuote: string;
+  ambiguous: boolean;
+  reason: string;
+  topic?: string;
+  subject?: SubjectRole;
+}
+
+export interface VerifiedProposal {
+  action: ProposalAction;
+  targetId: string | null;
+  evidenceQuote: string;
+  reason: string;
+  topic: string | null;
+  subject: SubjectRole;
+}
+
+export type VerifyRejectionCode =
+  | 'INVALID_INPUT'
+  | 'AMBIGUOUS_PROPOSAL'
+  | 'BARE_DISMISSAL'
+  | 'QUOTE_NOT_FOUND'
+  | 'OWNERSHIP_MISMATCH'
+  | 'TARGET_NOT_FOUND'
+  | 'TARGET_CONFLICT'
+  | 'TARGET_INVALID_STATE'
+  | 'SCOPE_VIOLATION'
+  | 'VERSION_CONFLICT';
+
+export type VerifyResult =
+  | {
+      accepted: true;
+      proposals: VerifiedProposal[];
+    }
+  | {
+      accepted: false;
+      code: VerifyRejectionCode;
+      reason: string;
+      proposalIndex?: number;
+    };
+
+export interface VerifyAnchor {
+  id: string;
+  branchId: string;
+  text: string;
+  subject: SubjectRole;
+  occurredAt: number;
+  knownAtUser?: number | null;
+  knownAtCat?: number | null;
+  realTimeMs?: number;
+  hostGeneration?: number | null;
+  hostMid?: string | null;
+  hostPosition?: number | null;
+}
+
+export interface VerifyState {
+  branchId: string;
+  branches: readonly BranchRecord[];
+  experiences: readonly Experience[];
+  edges: readonly ExperienceEdge[];
+  evidenceVersion: number;
+}
+
+export interface VerifyContext {
+  source: string;
+  branchId: string;
+  subject: SubjectRole;
+  anchorText: string;
+  anchorId?: string;
+  anchor?: VerifyAnchor;
+  expectedEvidenceVersion?: number;
+  viewpoint?: number;
+  additionalEdges?: readonly AdditionalWitnessEdge[];
+}
+
+export interface BranchLineageLimit {
+  branchId: string;
+  from: number;
+  to: number;
+}
+
+export type EffectiveStatus =
+  | TargetStatus
+  | 'corrected'
+  | 'superseded'
+  | 'conflict'
+  | 'unknown';
+
+export interface EffectiveExperienceState {
+  expId: string;
+  status: EffectiveStatus;
+  latestVersionExpId: string;
+  sourceExpIds: string[];
+}
+
+export type SufficiencyState = 'sufficient_exact' | 'sufficient_approx' | 'insufficient';
+
+export interface RecallQuery {
+  characterId: string;
+  threadId: string;
+  partitionId: string;
+  subject: SubjectRole;
+  query: string;
+  viewpoint?: number;
+  tokenBudget?: number;
+  recentMessageLimit?: number;
+  maxCandidates?: number;
+  roleCoreChars?: number;
+  expectedAuthEpoch?: number;
+  signal?: AbortSignal;
+}
+
+export type RecallMatchOrigin = 'fts' | 'bigram' | 'substring' | 'state_edge' | 'recent';
+
+export interface RecallEvidenceItem {
+  experience: Experience;
+  effectiveStatus: EffectiveStatus;
+  matchedBy: RecallMatchOrigin[];
+  score: number;
+  estimatedTokens: number;
+}
+
+export interface RecallChatHit {
+  mid: string;
+  generation: number;
+  ordinal: number;
+  role: 'user' | 'assistant';
+  text: string;
+  matchedBy: ('fts' | 'bigram' | 'substring')[];
+}
+
+export interface RecallUserCardFact {
+  factKey: string;
+  value: unknown;
+  sourceExpId: string;
+  occurredAt: number;
+}
+
+export interface AssembledRoleCore {
+  characterId: string;
+  name: string;
+  description: string;
+  greeting: string;
+  structuredProfile?: StructuredProfile;
+  renderedText: string;
+  estimatedTokens: number;
+}
+
+export interface RecallResult {
+  status: 'verified' | 'degraded';
+  degradedReason?: DegradedReason;
+  sufficiency: SufficiencyState;
+  branchId: string;
+  subject: SubjectRole;
+  viewpoint: number;
+  evidenceVersion: number;
+  head: HostHead;
+  roleCore: AssembledRoleCore;
+  recentMessages: StoredMessage[];
+  evidence: RecallEvidenceItem[];
+  chatHits: RecallChatHit[];
+  userCardFacts: RecallUserCardFact[];
+  effectiveStates: Record<string, EffectiveExperienceState>;
+  totalEstimatedTokens: number;
+  tokenBudget: number;
+}
+
+export type ProposeRejectionCode =
+  | VerifyRejectionCode
+  | 'ID_CONFLICT'
+  | 'AUTH_REVOKED';
+
+export interface AdditionalWitnessEdge {
+  toExpId: string;
+  edgeClass: EdgeClass;
+  relationKind: RelationKind;
+  witnessGroup?: number;
+}
+
+export interface ProposeInput {
+  characterId: string;
+  threadId: string;
+  partitionId: string;
+  source: string;
+  requestId: string;
+  subject: SubjectRole;
+  anchorText: string;
+  proposals: readonly Proposal[] | unknown;
+  expectedEvidenceVersion?: number;
+  anchorId?: string;
+  originKind?: OriginKind;
+  hostGeneration?: number | null;
+  hostMid?: string | null;
+  hostPosition?: number | null;
+  occurredAt?: number;
+  knownAtUser?: number | null;
+  knownAtCat?: number | null;
+  longTermScope?: LongTermScope;
+  realTimeMs?: number;
+  authorized?: boolean;
+  signal?: AbortSignal;
+  parentBranchId?: string | null;
+  forkStoryTurn?: number | null;
+  additionalEdges?: readonly AdditionalWitnessEdge[];
+  skipFence?: boolean;
+}
+
+export type ProposeResult =
+  | {
+      accepted: true;
+      replay: boolean;
+      evidenceVersion: number;
+      branchId: string;
+      anchorId: string;
+      experienceIds: string[];
+      experiences: Experience[];
+      edges: ExperienceEdge[];
+      projectedFactKeys: string[];
+    }
+  | {
+      accepted: false;
+      code: ProposeRejectionCode;
+      reason: string;
+      evidenceVersion: number;
+      currentEvidenceVersion?: number;
+      proposalIndex?: number;
+    };
+
+export interface MutationReplacementInput {
+  mid: string;
+  role: 'user' | 'assistant';
+  text: string;
+  ordinal: number;
+  hostGeneration: number;
+  authEpoch: number;
+  collectionEligible: boolean;
+  occurredAt?: number;
+  createdAt?: string;
+}
+
+export interface MutateMemoryInput {
+  kind: 'edit' | 'truncate' | 'regenerate';
+  characterId: string;
+  threadId: string;
+  partitionId: string;
+  source?: string;
+  hostGeneration?: number;
+  ordinal?: number;
+  fromOrdinal?: number;
+  removedMids?: readonly string[];
+  replacement?: MutationReplacementInput;
+  expectedEvidenceVersion?: number;
+  skipFence?: boolean;
+}
+
+export type MutateMemoryResult =
+  | {
+      applied: true;
+      branchId: string;
+      evidenceVersion: number;
+      invalidatedExperienceIds: string[];
+      preservedIndependentIds: string[];
+      replacementExpId?: string;
+    }
+  | {
+      applied: false;
+      code: 'VERSION_CONFLICT' | 'INVALID_INPUT';
+      reason: string;
+      evidenceVersion: number;
+      currentEvidenceVersion: number;
+    };
+
+export interface ResetMemoryInput {
+  characterId: string;
+  threadId: string;
+  partitionId: string;
+  source?: string;
+  newGeneration?: number;
+  expectedEvidenceVersion?: number;
+  skipFence?: boolean;
+}
+
+export type ResetMemoryResult =
+  | {
+      applied: true;
+      branchId: string;
+      evidenceVersion: number;
+      invalidatedExperienceIds: string[];
+      preservedIndependentIds: string[];
+    }
+  | {
+      applied: false;
+      code: 'VERSION_CONFLICT' | 'INVALID_INPUT';
+      reason: string;
+      evidenceVersion: number;
+      currentEvidenceVersion: number;
+    };
+
+export interface MemoryCore {
+  propose(input: ProposeInput): Promise<ProposeResult>;
+  recall(query: RecallQuery): Promise<RecallResult>;
+  mutate(input: MutateMemoryInput): Promise<MutateMemoryResult>;
+  reset(input: ResetMemoryInput): Promise<ResetMemoryResult>;
+}

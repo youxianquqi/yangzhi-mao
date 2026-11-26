@@ -1,9 +1,0 @@
-{
-  "id": "memory-v1",
-  "name": "经历记忆",
-  "version": "1.0.0",
-  "entry": "index.js",
-  "slots": [],
-  "permissions": ["provide:prompt", "hooks", "storage", "tasks"],
-  "overrides": ["promptBuilder"]
-}

@@ -4,11 +4,15 @@
     "lib": ["ES2023", "DOM", "DOM.Iterable"],
     "module": "NodeNext",
     "moduleResolution": "nodenext",
-    "allowJs": true,
-    "checkJs": true,
+    "strict": true,
+    "strictNullChecks": true,
+    "allowImportingTsExtensions": true,
+    "rewriteRelativeImportExtensions": true,
+    "erasableSyntaxOnly": true,
+    "verbatimModuleSyntax": true,
     "noEmit": true,
     "types": []
   },
-  "include": ["server.js", "src/**/*.js", "public/**/*.js", "plugins/**/*.js", "mcp/**/*.js", "mcp/**/*.mjs", "types/**/*.d.ts"],
+  "include": ["src/**/*.ts", "src/**/*.d.ts", "test/**/*.ts"],
   "exclude": ["node_modules", "data"]
 }
