@@ -43,7 +43,7 @@ export { computeEffectiveActivation } from './retention.ts';
 export { loadVisibleEmotionSummary } from './emotions.ts';
 export { readTokenCalibrationFactor } from './calibration.ts';
 export { collectHardProofCascadeInvalidations } from '../persistence/invalidation.ts';
-export { recallContext, estimateTokens } from './recall.ts';
+export { recallContext, estimateTokens, loadActiveCommitments, type ActiveCommitmentSummary } from './recall.ts';
 
 function readProposalBranches(
   facade: PersistenceFacade,

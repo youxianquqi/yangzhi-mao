@@ -139,7 +139,7 @@ export function createConsistencyCoordinator(
 
       const prevRow = db
         .prepare(
-          'SELECT synced_generation, synced_revision_seq, synced_revision_token, last_auth_epoch, updated_version ' +
+          'SELECT synced_generation, synced_revision_seq, synced_revision_token, last_auth_epoch, processed_cursor_json, updated_version ' +
             'FROM branch_sync WHERE branch_id = ?',
         )
         .get(branchId);
@@ -204,7 +204,36 @@ export function createConsistencyCoordinator(
         commitVersion ??
         Number(db.prepare('SELECT COALESCE(MAX(evidence_version), 0) AS v FROM commits').get()?.v ?? 0);
 
+      let preservedDigest: Record<string, unknown> = {};
+      if (prevRow?.processed_cursor_json) {
+        try {
+          const prevCursor = JSON.parse(String(prevRow.processed_cursor_json)) as Record<string, unknown>;
+          if (
+            prevCursor &&
+            typeof prevCursor === 'object' &&
+            prevCursor.digestGeneration === head.generation &&
+            typeof prevCursor.digestLastOrdinal === 'number' &&
+            Number.isInteger(prevCursor.digestLastOrdinal) &&
+            prevCursor.digestLastOrdinal >= 0 &&
+            typeof prevCursor.digestLastMid === 'string' &&
+            activeMidSet.has(prevCursor.digestLastMid)
+          ) {
+            preservedDigest = {
+              digestGeneration: prevCursor.digestGeneration,
+              digestLastOrdinal: prevCursor.digestLastOrdinal,
+              digestLastMid: prevCursor.digestLastMid,
+              ...(typeof prevCursor.digestUpdatedAt === 'string'
+                ? { digestUpdatedAt: prevCursor.digestUpdatedAt }
+                : {}),
+            };
+          }
+        } catch {
+          // Ignore malformed legacy cursor JSON and overwrite cleanly.
+        }
+      }
+
       const cursorSummary = JSON.stringify({
+        ...preservedDigest,
         authEpoch: head.authEpoch,
         skippedUncollected: hasUncollectedMessages,
         reconciledAt: now,

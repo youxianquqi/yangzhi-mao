@@ -13,8 +13,10 @@ import { loadVisibleUserCardFacts, mapBranchRow, mapEdgeRow, mapExperienceRow } 
 import { computeEffectiveActivation, loadVisibleRetentionStates } from './retention.ts';
 import type {
   AssembledRoleCore,
+  BranchLineageLimit,
   EffectiveExperienceState,
   Experience,
+  ExperienceEdge,
   RecallChatHit,
   RecallEmotionBucket,
   RecallEvidenceItem,
@@ -22,6 +24,7 @@ import type {
   RecallQuery,
   RecallResult,
   RecallUserCardFact,
+  SubjectRole,
   SufficiencyState,
 } from './types.ts';
 import {
@@ -290,6 +293,135 @@ function chatQuoteIdentity(branchId: string, generation: number, mid: string): s
   return JSON.stringify([branchId, generation, mid]);
 }
 
+export interface ActiveCommitmentSummary {
+  id: string;
+  subject: SubjectRole;
+  quote: string;
+  topic: string | null;
+  occurredAt: number;
+}
+
+interface VisibleLedgerState {
+  lineageLimits: Map<string, BranchLineageLimit>;
+  lineageBranchIds: string[];
+  visibleExps: Experience[];
+  visibleMap: Map<string, Experience>;
+  visibleIds: Set<string>;
+  visibleEdges: ExperienceEdge[];
+  proofs: Map<string, readonly string[]>;
+  stateMap: Map<string, EffectiveExperienceState>;
+}
+
+function loadVisibleLedgerState(
+  db: DatabaseSync,
+  branchId: string,
+  headGeneration: number,
+  subject: SubjectRole,
+  viewpointCutoff: number = Number.MAX_SAFE_INTEGER,
+): VisibleLedgerState | null {
+  const branchRows = db
+    .prepare(
+      'SELECT branch_id, character_id, partition_id, thread_id, parent_branch_id, fork_story_turn, hidden, created_at ' +
+        'FROM branches',
+    )
+    .all();
+  const branches = branchRows.map((row) => mapBranchRow(row as Record<string, unknown>));
+
+  const lineageLimits = buildBranchLineageLimits(branches, branchId, viewpointCutoff);
+  const lineageBranchIds = Array.from(lineageLimits.keys());
+  if (lineageBranchIds.length === 0) {
+    return null;
+  }
+
+  const placeholders = lineageBranchIds.map(() => '?').join(', ');
+  const knownColumn = subject === 'user' ? 'known_at_user' : 'known_at_cat';
+  const branchLimits = Array.from(lineageLimits.values());
+  const branchVisibilityClauses = branchLimits
+    .map(() => `(branch_id = ? AND occurred_at >= ? AND occurred_at <= ? AND ${knownColumn} <= ?)`)
+    .join(' OR ');
+  const branchVisibilityParams = branchLimits.flatMap((limit) => [
+    limit.branchId,
+    limit.from,
+    limit.to,
+    limit.to,
+  ]);
+  const expRows = db
+    .prepare(
+      `SELECT id, branch_id, origin_kind, source_actor, subject, event_type, quote, topic, target_status, ` +
+        `host_generation, host_mid, host_position, occurred_at, known_at_user, known_at_cat, real_time_ms, ` +
+        `auth_epoch, long_term_scope, created_version, invalidated, invalidated_version, invalidated_reason ` +
+        `FROM experiences ` +
+        `WHERE invalidated = 0 AND ${knownColumn} IS NOT NULL AND ${knownColumn} >= occurred_at ` +
+        `AND (${branchVisibilityClauses})`,
+    )
+    .all(...branchVisibilityParams);
+  const allExps = expRows.map((row) => mapExperienceRow(row as Record<string, unknown>));
+
+  const activeGenerationByBranch = new Map<string, number>(
+    db.prepare(`SELECT branch_id, synced_generation FROM branch_sync WHERE branch_id IN (${placeholders})`)
+      .all(...lineageBranchIds)
+      .map((row) => [String(row.branch_id), Number(row.synced_generation)]),
+  );
+  activeGenerationByBranch.set(branchId, headGeneration);
+  const visibleExps = filterVisibleExperiences(allExps, lineageLimits, subject, activeGenerationByBranch);
+  const visibleMap = new Map(visibleExps.map((exp) => [exp.id, exp]));
+  const visibleIds = new Set(visibleMap.keys());
+
+  const edgeRows = db
+    .prepare(
+      `SELECT e.from_exp_id, e.to_exp_id, e.edge_class, e.relation_kind, e.witness_group, e.created_version ` +
+        `FROM experience_edges e ` +
+        `JOIN experiences src ON src.id = e.from_exp_id ` +
+        `WHERE src.branch_id IN (${placeholders}) AND src.invalidated = 0`,
+    )
+    .all(...lineageBranchIds);
+  const visibleEdges = edgeRows
+    .map((row) => mapEdgeRow(row))
+    .filter((edge) => visibleIds.has(edge.fromExpId) &&
+      (edge.edgeClass === 'hard_proof' || visibleIds.has(edge.toExpId)));
+  const proofs = collectCompleteHardProofs(visibleIds, visibleEdges);
+  const stateMap = resolveEffectiveStates(visibleExps, visibleEdges);
+
+  return {
+    lineageLimits,
+    lineageBranchIds,
+    visibleExps,
+    visibleMap,
+    visibleIds,
+    visibleEdges,
+    proofs,
+    stateMap,
+  };
+}
+
+/**
+ * Loads currently active commitments visible on a branch snapshot under read_both().
+ */
+export function loadActiveCommitments(
+  db: DatabaseSync,
+  branchId: string,
+  headGeneration: number,
+  subject: SubjectRole = 'user',
+): ActiveCommitmentSummary[] {
+  const state = loadVisibleLedgerState(db, branchId, headGeneration, subject);
+  if (!state) return [];
+  return state.visibleExps
+    .filter(
+      (exp) =>
+        exp.eventType === 'commitment' &&
+        state.stateMap.get(exp.id)?.status === 'active' &&
+        state.proofs.has(exp.id),
+    )
+    .sort((a, b) => a.occurredAt - b.occurredAt || a.id.localeCompare(b.id))
+    .map((exp) => ({
+      id: exp.id,
+      subject: exp.subject,
+      quote: exp.quote,
+      topic: exp.topic,
+      occurredAt: exp.occurredAt,
+    }));
+}
+
 export async function recallContext(
   facade: PersistenceFacade,
   query: RecallQuery,
@@ -335,19 +467,15 @@ export async function recallContext(
               estimatedTokens: Math.ceil(roleCore.estimatedTokens * calibrationFactor),
             };
 
-      const branchRows = db
-        .prepare(
-          'SELECT branch_id, character_id, partition_id, thread_id, parent_branch_id, fork_story_turn, hidden, created_at ' +
-            'FROM branches',
-        )
-        .all();
-      const branches = branchRows.map((row) => mapBranchRow(row as Record<string, unknown>));
+      const visibleState = loadVisibleLedgerState(
+        db,
+        ctx.branchId,
+        ctx.head.generation,
+        ctx.subject,
+        ctx.viewpoint ?? Number.MAX_SAFE_INTEGER,
+      );
 
-      const viewpointCutoff = ctx.viewpoint ?? Number.MAX_SAFE_INTEGER;
-      const lineageLimits = buildBranchLineageLimits(branches, ctx.branchId, viewpointCutoff);
-      const lineageBranchIds = Array.from(lineageLimits.keys());
-
-      if (lineageBranchIds.length === 0) {
+      if (!visibleState) {
         return {
           viewpoint: query.viewpoint ?? 0,
           roleCore: calibratedRoleCore,
@@ -362,54 +490,16 @@ export async function recallContext(
         };
       }
 
-      const placeholders = lineageBranchIds.map(() => '?').join(', ');
-      const knownColumn = ctx.subject === 'user' ? 'known_at_user' : 'known_at_cat';
-      const branchLimits = Array.from(lineageLimits.values());
-      const branchVisibilityClauses = branchLimits
-        .map(() => `(branch_id = ? AND occurred_at >= ? AND occurred_at <= ? AND ${knownColumn} <= ?)`)
-        .join(' OR ');
-      const branchVisibilityParams = branchLimits.flatMap((limit) => [
-        limit.branchId,
-        limit.from,
-        limit.to,
-        limit.to,
-      ]);
-      const expRows = db
-        .prepare(
-          `SELECT id, branch_id, origin_kind, source_actor, subject, event_type, quote, topic, target_status, ` +
-            `host_generation, host_mid, host_position, occurred_at, known_at_user, known_at_cat, real_time_ms, ` +
-            `auth_epoch, long_term_scope, created_version, invalidated, invalidated_version, invalidated_reason ` +
-            `FROM experiences ` +
-            `WHERE invalidated = 0 AND ${knownColumn} IS NOT NULL AND ${knownColumn} >= occurred_at ` +
-            `AND (${branchVisibilityClauses})`,
-        )
-        .all(...branchVisibilityParams);
-      const allExps = expRows.map((row) => mapExperienceRow(row as Record<string, unknown>));
-
-      const activeGenerationByBranch = new Map<string, number>(
-        db.prepare(`SELECT branch_id, synced_generation FROM branch_sync WHERE branch_id IN (${placeholders})`)
-          .all(...lineageBranchIds)
-          .map((row) => [String(row.branch_id), Number(row.synced_generation)]),
-      );
-      activeGenerationByBranch.set(ctx.branchId, ctx.head.generation);
-      const visibleExps = filterVisibleExperiences(allExps, lineageLimits, ctx.subject, activeGenerationByBranch);
-      const visibleMap = new Map(visibleExps.map((exp) => [exp.id, exp]));
-      const visibleIds = new Set(visibleMap.keys());
-
-      const edgeRows = db
-        .prepare(
-          `SELECT e.from_exp_id, e.to_exp_id, e.edge_class, e.relation_kind, e.witness_group, e.created_version ` +
-            `FROM experience_edges e ` +
-            `JOIN experiences src ON src.id = e.from_exp_id ` +
-            `WHERE src.branch_id IN (${placeholders}) AND src.invalidated = 0`,
-        )
-        .all(...lineageBranchIds);
-      const visibleEdges = edgeRows
-        .map((row) => mapEdgeRow(row))
-        .filter((edge) => visibleIds.has(edge.fromExpId) &&
-          (edge.edgeClass === 'hard_proof' || visibleIds.has(edge.toExpId)));
-      const proofs = collectCompleteHardProofs(visibleIds, visibleEdges);
-      const stateMap = resolveEffectiveStates(visibleExps, visibleEdges);
+      const {
+        lineageLimits,
+        lineageBranchIds,
+        visibleExps,
+        visibleMap,
+        visibleIds,
+        visibleEdges,
+        proofs,
+        stateMap,
+      } = visibleState;
       const effects = new Map<string, string[]>();
       const sourceAnchorById = new Map<string, string>();
       for (const edge of visibleEdges) {
@@ -671,6 +761,7 @@ export async function recallContext(
       evidence: [],
       chatHits: [],
       userCardFacts: [],
+      emotionSummary: [],
       effectiveStates: {},
       totalEstimatedTokens: roleCore.estimatedTokens,
       tokenBudget,

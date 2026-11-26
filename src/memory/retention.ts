@@ -28,6 +28,20 @@ export type ProtectionReason =
   | 'user_card_fact'
   | 'character_independent';
 
+function resolveNonCommitmentProtection(
+  subject: string,
+  longTermScope: string,
+  hasUserCardFacts: boolean,
+): { protectedFlag: number; reason: ProtectionReason | null } {
+  if (subject === 'user' && hasUserCardFacts) {
+    return { protectedFlag: 1, reason: 'user_card_fact' };
+  }
+  if (longTermScope === 'character_independent') {
+    return { protectedFlag: 1, reason: 'character_independent' };
+  }
+  return { protectedFlag: 0, reason: null };
+}
+
 function resolveInitialProtection(
   exp: Experience,
   hasUserCardFacts: boolean,
@@ -35,13 +49,7 @@ function resolveInitialProtection(
   if (exp.eventType === 'commitment' && exp.targetStatus === 'active') {
     return { protectedFlag: 1, reason: 'active_commitment' };
   }
-  if (exp.subject === 'user' && hasUserCardFacts) {
-    return { protectedFlag: 1, reason: 'user_card_fact' };
-  }
-  if (exp.longTermScope === 'character_independent') {
-    return { protectedFlag: 1, reason: 'character_independent' };
-  }
-  return { protectedFlag: 0, reason: null };
+  return resolveNonCommitmentProtection(exp.subject, exp.longTermScope, hasUserCardFacts);
 }
 
 /**
@@ -62,17 +70,41 @@ export function initializeRetentionState(
 }
 
 /**
- * Releases protection on a commitment after it is fulfilled or cancelled.
+ * Releases commitment protection after fulfill/cancel unless another retention condition still holds.
  */
 export function releaseRetentionProtection(
   db: DatabaseSync,
   expId: string,
   txVersion: number,
 ): void {
+  const expRow = db
+    .prepare('SELECT subject, long_term_scope FROM experiences WHERE id = ? AND invalidated = 0')
+    .get(expId);
+
+  let protectedFlag = 0;
+  let reason: ProtectionReason | null = null;
+  if (expRow) {
+    const subject = String(expRow.subject);
+    const hasActiveCardFact =
+      subject === 'user' &&
+      Boolean(
+        db
+          .prepare(
+            "SELECT 1 FROM user_card_facts WHERE source_exp_id = ? AND invalidated = 0 AND value_json <> 'null' LIMIT 1",
+          )
+          .get(expId),
+      );
+    ({ protectedFlag, reason } = resolveNonCommitmentProtection(
+      subject,
+      String(expRow.long_term_scope),
+      hasActiveCardFact,
+    ));
+  }
+
   db.prepare(
-    'UPDATE retention_state SET protected = 0, protection_reason = NULL, updated_version = ? ' +
+    'UPDATE retention_state SET protected = ?, protection_reason = ?, updated_version = ? ' +
       'WHERE exp_id = ?',
-  ).run(txVersion, expId);
+  ).run(protectedFlag, reason, txVersion, expId);
 }
 
 /**
@@ -156,12 +188,13 @@ export async function applyRetentionReinforcement(
     boost > MAX_ACTIVATION ||
     !isStoryTurn(realTimeMs)
   ) {
+    const currentVersion = await facade.memory.readEvidenceVersion();
     return {
       applied: false,
       code: 'INVALID_INPUT',
       reason: 'reinforce requires non-empty expIds, finite boost in (0, 5], and valid realTimeMs.',
-      evidenceVersion: await facade.memory.readEvidenceVersion(),
-      currentEvidenceVersion: await facade.memory.readEvidenceVersion(),
+      evidenceVersion: currentVersion,
+      currentEvidenceVersion: currentVersion,
     };
   }
 

@@ -6,6 +6,7 @@ import {
   CharacterSummarySchema,
   CreateCharacterInputSchema,
   CreateCharacterOutputSchema,
+  GetPendingTurnsOutputSchema,
   GetRuntimeStatusOutputSchema,
   IdentifierSchema,
   ManageThreadOutputSchema,
@@ -31,6 +32,11 @@ test('B10 safe mode denies all MCP writes before changing storage', async (t) =>
   try {
     await client.connect();
     assert.equal(requireToolResult(await client.call('get_runtime_status')).safeMode, true);
+    const pendingRead = GetPendingTurnsOutputSchema.parse(
+      requireToolResult(await client.call('get_pending_turns', { summaryOnly: true })),
+    );
+    assert.equal(pendingRead.hasPending, false);
+    assert.equal(pendingRead.pendingCount, 0);
     const quote = '书桌上放着信封';
     for (const [name, args] of [
       ['create_character', { characterId: 'blocked-direct', name: '橘子', description: '橘猫' }],
@@ -38,6 +44,8 @@ test('B10 safe mode denies all MCP writes before changing storage', async (t) =>
       ['propose_memory', { ...scope, requestId: 'safe-mode-record', anchorText: quote, proposals: [proposal('record', quote)] }],
       ['manage_thread', { ...scope, action: 'reset', ...headCas(oldHead) }],
       ['manage_thread', { characterId: scope.characterId, threadId: 'blocked-thread', action: 'create', name: '新分线' }],
+      ['append_turn', { ...scope, userText: '今天风很大', assistantText: '注意添衣' }],
+      ['mark_turns_digested', { ...scope, generation: oldHead.generation, lastOrdinal: 0, lastMid: 'missing-mid' }],
     ] as const) {
       const error = requireToolError(await client.call(name, args));
       assert.equal(error.code, 'AUTH_REVOKED');
@@ -237,8 +245,11 @@ test('create_character creates fenced character matching CharacterSummarySchema 
   try {
     await client.connect();
     const status = GetRuntimeStatusOutputSchema.parse(requireToolResult(await client.call('get_runtime_status')));
-    assert.equal(status.capabilities.length, 8);
+    assert.equal(status.capabilities.length, 11);
     assert.ok(status.capabilities.includes('create_character'));
+    assert.ok(status.capabilities.includes('append_turn'));
+    assert.ok(status.capabilities.includes('get_pending_turns'));
+    assert.ok(status.capabilities.includes('mark_turns_digested'));
 
     const created = CreateCharacterOutputSchema.parse(requireToolResult(await client.call('create_character', {
       characterId: 'Mochi-Cat',

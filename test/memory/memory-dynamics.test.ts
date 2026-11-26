@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { estimateTokens, verifyProposals } from '../../src/memory/core.ts';
+import { estimateTokens, loadVisibleEmotionSummary, verifyProposals } from '../../src/memory/core.ts';
 import { headCas, openFixture, proposal, proposalInput, requireAccepted } from '../regression-fixtures.ts';
 
 test('retention_state protects commitments, card facts, and independent records, and releases on fulfill/cancel/invalidation', async (t) => {
@@ -269,4 +269,104 @@ test('token_calibration reads persisted factor, updates smoothly, and clamps str
   });
   assert.equal(scaled.roleCore.estimatedTokens, baseline.roleCore.estimatedTokens * 2);
   assert.ok(scaled.totalEstimatedTokens > baseline.totalEstimatedTokens);
+});
+
+test('fulfill/cancel preserves character_independent and user_card_fact retention protection', async (t) => {
+  const { facade, core, scope, branchId } = await openFixture(t);
+
+  const indepQuote = '我答应每周都会给你带小鱼干';
+  const indepCommit = requireAccepted(await core.propose(proposalInput(scope, 'ret-indep-commit', indepQuote, {
+    longTermScope: 'character_independent',
+    proposals: [proposal('commitment', indepQuote)],
+  })));
+
+  const cardQuote = '我答应明天按时吃早饭，记住我只喝无糖黑咖啡';
+  const cardCommit = requireAccepted(await core.propose(proposalInput(scope, 'ret-card-commit', cardQuote, {
+    longTermScope: 'branch',
+    proposals: [{
+      ...proposal('commitment', cardQuote),
+      userCardFacts: [{ factKey: 'drink:morning', value: '无糖黑咖啡' }],
+    }],
+  })));
+
+  const fulfillIndepQuote = '这周已经给你带过小鱼干啦';
+  requireAccepted(await core.propose(proposalInput(scope, 'ret-indep-fulfill', fulfillIndepQuote, {
+    longTermScope: 'branch',
+    proposals: [proposal('fulfill', fulfillIndepQuote, indepCommit.experienceIds[0])],
+  })));
+
+  const cancelCardQuote = '我取消明天按时吃早饭的约定';
+  requireAccepted(await core.propose(proposalInput(scope, 'ret-card-cancel', cancelCardQuote, {
+    longTermScope: 'branch',
+    proposals: [proposal('cancel', cancelCardQuote, cardCommit.experienceIds[0])],
+  })));
+
+  const snap = facade.memory.openReadSnapshot(branchId);
+  try {
+    const readProtection = (id: string) => {
+      const row = snap.db
+        .prepare('SELECT protected, protection_reason FROM retention_state WHERE exp_id = ?')
+        .get(id);
+      return row ? { protected: Number(row.protected), protection_reason: row.protection_reason } : undefined;
+    };
+    assert.deepEqual(readProtection(indepCommit.experienceIds[0]), {
+      protected: 1,
+      protection_reason: 'character_independent',
+    });
+    assert.deepEqual(readProtection(cardCommit.experienceIds[0]), {
+      protected: 1,
+      protection_reason: 'user_card_fact',
+    });
+  } finally {
+    snap.close();
+  }
+});
+
+test('emotions skip corrected and superseded experiences during aggregation', async (t) => {
+  const { facade, core, scope, branchId } = await openFixture(t);
+
+  const oldQuote = '昨天拿到通知以为被拒绝了好难过';
+  const oldExp = requireAccepted(await core.propose(proposalInput(scope, 'emo-old', oldQuote, {
+    occurredAt: 1,
+    proposals: [{
+      ...proposal('record', oldQuote),
+      emotions: [{ category: '难过', intensity: 0.9, confidence: 0.95 }],
+    }],
+  })));
+
+  const supersededQuote = '旧方案让我有些焦虑';
+  const supersededExp = requireAccepted(await core.propose(proposalInput(scope, 'emo-super', supersededQuote, {
+    occurredAt: 2,
+    proposals: [{
+      ...proposal('record', supersededQuote),
+      emotions: [{ category: '焦虑', intensity: 0.85, confidence: 0.9 }],
+    }],
+  })));
+
+  const correctQuote = '更正一下，昨天其实是误看成拒信了，结果已经通过超开心';
+  requireAccepted(await core.propose(proposalInput(scope, 'emo-correct', correctQuote, {
+    occurredAt: 3,
+    proposals: [{
+      ...proposal('correct', correctQuote, oldExp.experienceIds[0]),
+      emotions: [{ category: '开心', intensity: 0.9, confidence: 0.95 }],
+    }],
+  })));
+
+  const recalled = await core.recall({ ...scope, subject: 'user', query: '' });
+  assert.ok(!recalled.emotionSummary?.some((b) => b.sourceExpId === oldExp.experienceIds[0] || b.category === '难过'));
+  assert.ok(recalled.emotionSummary?.some((b) => b.category === '开心'));
+
+  const snap = facade.memory.openReadSnapshot(branchId);
+  try {
+    const supId = supersededExp.experienceIds[0];
+    const visibleIds = new Set([supId]);
+    const proofs = new Map<string, readonly string[]>([[supId, []]]);
+    const states = new Map([
+      [supId, { expId: supId, status: 'superseded' as const, latestVersionExpId: supId, sourceExpIds: [] }],
+    ]);
+    const summary = loadVisibleEmotionSummary(snap.db, [branchId], visibleIds, proofs, states, 3, Date.now());
+    assert.deepEqual(summary, []);
+  } finally {
+    snap.close();
+  }
 });

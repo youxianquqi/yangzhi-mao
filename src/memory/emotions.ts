@@ -90,7 +90,15 @@ export function loadVisibleEmotionSummary(
     const sourceExpId = String(row.source_exp_id);
     if (!visibleIds.has(sourceExpId) || !proofs.has(sourceExpId)) continue;
     const state = states.get(sourceExpId);
-    if (!state || state.status === 'unknown' || state.status === 'conflict') continue;
+    if (
+      !state ||
+      state.status === 'unknown' ||
+      state.status === 'conflict' ||
+      state.status === 'corrected' ||
+      state.status === 'superseded'
+    ) {
+      continue;
+    }
 
     const entry: EmotionRow = {
       subject: String(row.subject) as SubjectRole,

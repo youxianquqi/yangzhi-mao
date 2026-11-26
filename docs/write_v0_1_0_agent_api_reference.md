@@ -7,14 +7,14 @@
 
 | 需求场景 | 首选直接调用接口 | 所在文件 | 说明 |
 | --- | --- | --- | --- |
-| 外部 Agent（Claude Code / Codex 等）接入 | 8 个 MCP Tools（stdio） | `src/mcp/tools.ts` / `server.ts` | 自带 Zod 校验、脱敏、`SAFE_MODE` 拦截与优雅排空 |
+| 外部 Agent（Claude Code / Codex 等）接入 | 11 个 MCP Tools（stdio） | `src/mcp/tools.ts`（入口）+ `src/mcp/tools/*.ts` / `server.ts` | 自带 Zod 校验与 `.describe()`、脱敏、`SAFE_MODE` 拦截与优雅排空 |
 | 进程内记忆提议、召回、改史/重置联动 | `createMemoryCore(facade)` | `src/memory/core.ts` | 自动处理祖先分支锁序、对账、授权世代核验与事务 |
 | 角色/剧情线/分区/聊天轮次/SQLite 快照读写 | `createPersistenceFacade(opts)` | `src/persistence/facade.ts` | 统一封装 JSON 原子写、跨进程锁、索引同步与 `read_both()` |
 | 纯函数校验、Token 估算、分词、角色卡解析 | 各子模块导出纯函数 | `verify.ts` / `recall.ts` / `search-tokens.ts` / `character-card.ts` | 无副作用，可直接复用在测试、新工具或插件里 |
 
 ## 一、MCP 协议层（`src/mcp/`）
 
-### 1.1 MCP 工具全表（8 个已注册工具）
+### 1.1 MCP 工具全表（11 个已注册工具）
 
 | 工具名 | 读写属性 | 关键入参（Zod 校验） | 核心返回字段 | 并发与写保护约束 |
 | --- | --- | --- | --- | --- |
@@ -24,23 +24,27 @@
 | `recall_context` | 只读 | `characterId`, `threadId?`, `partitionId?`, `subject?='user'`, `query?=''`, `viewpoint?`, `tokenBudget?`, `recentMessageLimit?`, `maxCandidates?`, `roleCoreChars?`, `provider?`, `model?` | `status` (`verified`/`degraded`), `sufficiency`, `evidenceVersion`, `head`, `roleCore`, `recentMessages`, `evidence`, `chatHits`, `userCardFacts`, `emotionSummary?`, `effectiveStates`, `totalEstimatedTokens`, `tokenBudget` | 走 `read_both()`，结合 `retention_state` 排序与 `token_calibration` 校准；交付前二次核验 `authEpoch` 与 `storeInstanceId` |
 | `create_character` | 写入 | `characterId?`, `name`, `description`, `greeting?`, `structuredProfile?`, `activePartitionId?` | `characterId`, `name`, `description`, `greeting`, `structuredProfile?`, `activePartitionId`, `defaultThreadDeleted`, `createdAt`, `updatedAt` | `SAFE_MODE=1` 拒绝；持 `{ membership, threads }` 锁；重复 ID 抛 `CHARACTER_EXISTS` |
 | `import_character_card` | 写入 | `dataBase64`（<=8MB 字符）, `format?='auto'|'png'|'json'`, `characterId?`, `activePartitionId?` | `imported: true`, `sourceFormat`, `cardSpec`, `character` | `SAFE_MODE=1` 拒绝；持 `{ membership, threads }` 锁 |
-| `propose_memory` | 写入 | `characterId`, `threadId?`, `partitionId?`, `requestId`, `subject?='user'`, `anchorText`, `proposals[]` (1–24，支持 `userCardFacts?` 与 `emotions?`), `expectedEvidenceVersion?`, `occurredAt?`, `knownAtUser?`, `knownAtCat?`, `longTermScope?`, `parentBranchId?`, `forkStoryTurn?` | `accepted: true`, `replay`, `source` (`mcp:<client>`), `branchId`, `evidenceVersion`, `anchorId`, `experienceIds`, `projectedFactKeys` | `SAFE_MODE=1` 拒绝；仅允许 `subject='user'`；按 `(source, requestId)` 幂等重放 |
+| `propose_memory` | 写入 | `characterId`, `threadId?`, `partitionId?`, `requestId`, `subject?='user'`, `anchorText`, `proposals[]` (1–24，支持 `userCardFacts?` 与 `emotions?`), `expectedEvidenceVersion?`, `occurredAt?`, `knownAtUser?`, `knownAtCat?`, `longTermScope?`, `hostMid?`, `hostGeneration?`, `hostPosition?`, `parentBranchId?`, `forkStoryTurn?` | `accepted: true`, `replay`, `source` (`mcp:<client>`), `branchId`, `evidenceVersion`, `anchorId`, `experienceIds`, `projectedFactKeys` | `SAFE_MODE=1` 拒绝；仅允许 `subject='user'`；按 `(source, requestId)` 幂等重放；传 `hostMid` 时校验宿主消息原话并绑定 `desktop_chat` 根 |
 | `manage_thread` | 写入 | `action: 'create'|'reset'`, `characterId`, `threadId?`, `partitionId?`, `name?`（create 必填）, `expectedGeneration?`, `expectedRevisionSeq?`, `expectedRevisionToken?` | `action`, `characterId`, `threadId`, `partitionId`, `branchId`, `generation`, `revisionSeq`, `revisionToken`, `evidenceVersion?`, `invalidatedExperienceIds?`, `preservedIndependentIds?`, `createdAt?` | `SAFE_MODE=1` 拒绝；`create` 持 `membership` 锁；`reset` 持 `threads` 锁 + CAS + 强制对账 |
+| `append_turn` | 写入 | `characterId`, `threadId?`, `partitionId?`, `userText`, `assistantText`, `expectedGeneration?`, `expectedRevisionSeq?`, `expectedRevisionToken?` | `head`, `userMid`, `assistantMid` | `SAFE_MODE=1` 拒绝；经 `facade.chat.publishTurn({ collectionEligible: true })` 原子落盘原文，不做记忆提炼 |
+| `get_pending_turns` | 只读 | `summaryOnly?=false`, `characterId?`, `threadId?`, `partitionId?`, `limit?=40`（上限 100） | `hasPending`, `pendingCount`, `branches[]`；`summaryOnly: false` 另含 `branchId?`, `characterId?`, `threadId?`, `partitionId?`, `evidenceVersion?`, `head?`, `hasMore?`, `messages?`, `activeCommitments?` | 走 `read_both()`（跨分片时结合 `facade.chat.readPage` 校验修订一致）比对 `branch_sync.processed_cursor_json`；只读不改库 |
+| `mark_turns_digested` | 写入 | `characterId`, `threadId?`, `partitionId?`, `generation`, `lastOrdinal`, `lastMid` | `branchId`, `characterId`, `threadId`, `partitionId`, `generation`, `lastOrdinal`, `lastMid`, `updated`, `evidenceVersion` | `SAFE_MODE=1` 拒绝；持线程锁与 `commitLedgerTx` 事务单调推进 `branch_sync.processed_cursor_json` |
 
 ### 1.2 MCP 模块导出函数与类
 
 | 导出符号 | 文件 | 签名与用途 |
 | --- | --- | --- |
-| `createWriteMcpServer` | `src/mcp/server.ts` | `(options: CreateWriteMcpServerOptions) => McpServer`：创建并注册全部 8 个工具的 `McpServer` 实例 |
+| `createWriteMcpServer` | `src/mcp/server.ts` | `(options: CreateWriteMcpServerOptions) => McpServer`：创建并注册全部 11 个工具的 `McpServer` 实例 |
 | `startStdioMcpServer` | `src/mcp/server.ts` | `(options?: StartStdioMcpServerOptions) => RunningStdioMcpServer`：启动 stdio MCP 服务，带 `DrainingStdioTransport` 排空、`SIGINT`/`SIGTERM` 处理与干净关闭 |
-| `registerWriteTools` | `src/mcp/tools.ts` | `(ctx: RegisterToolsContext) => void`：向已有 `McpServer` 注册全部 Write 工具 |
-| `createInFlightTracker` | `src/mcp/tools.ts` | `() => InFlightTracker`：在途请求计数器（`isShuttingDown` / `activeCount` / `beginShutdown` / `track` / `drain`） |
+| `registerWriteTools` | `src/mcp/tools.ts` | `(ctx: RegisterToolsContext) => void`：对外统一注册入口，编排 `tools/runtime.ts`、`tools/character.ts`、`tools/memory.ts`、`tools/thread.ts`、`tools/digest.ts` 注册全部 11 个 Write 工具 |
+| `createInFlightTracker` | `src/mcp/tools.ts`（实装于 `src/mcp/tools/shared.ts`） | `() => InFlightTracker`：在途请求计数器（`isShuttingDown` / `activeCount` / `beginShutdown` / `track` / `drain`） |
+| 领域工具模块与共享辅助 | `src/mcp/tools/` | `shared.ts`（`createToolExecutor`、`resolveThreadScope`、`createCharacterFenced`、摘要映射）、`runtime.ts`（`registerRuntimeTools`）、`character.ts`（`registerCharacterTools`）、`memory.ts`（`registerMemoryTools`）、`thread.ts`（`registerThreadTools`）、`digest.ts`（`registerDigestTools`） |
 | `parseCharacterCardFromBase64` | `src/mcp/character-card.ts` | `(dataBase64: string, format?: 'auto'|'png'|'json') => ParsedCardImport`：纯内存解析 PNG（`tEXt`/`zTXt`/`iTXt` 的 `chara`/`ccv3`）与 JSON 角色卡（v1/v2/v3/native），防解压炸弹与原型污染 |
 | `McpToolError` | `src/mcp/errors.ts` | `new McpToolError(code, message, { retryable?, field?, proposalIndex?, evidenceVersion?, cause? })`：标准可恢复工具错误类 |
 | `sanitizeDiagnosticText` | `src/mcp/errors.ts` | `(raw: string) => string`：脱敏 Windows/Unix 路径、`file://`、API Key、Bearer/Basic Token 与堆栈（截断 500 字） |
 | `toStructuredError` | `src/mcp/errors.ts` | `(error: unknown) => McpStructuredError`：把 `McpToolError` / `PersistenceError` / `ZodError` / `AbortError` 统一映射为结构化错误 |
 | `toMcpToolErrorResult` | `src/mcp/errors.ts` | `(error: unknown) => CallToolResult`：生成 `isError: true` 的 MCP 标准错误返回体 |
-| Zod Schema 常量 | `src/mcp/schemas.ts` | `IdentifierSchema`（拦截 Windows 保留设备名）、`PartitionIdSchema`、`RequestIdSchema`、`SubjectRoleSchema`、`CharacterSummarySchema`、`StructuredProfileInputSchema`、`StructuredProfileOutputSchema`、`UserCardFactInputSchema`、`EmotionInputSchema`、`ProposalItemInputSchema`，以及全部 8 个工具的 `*InputSchema` / `*OutputSchema` |
+| Zod Schema 常量 | `src/mcp/schemas.ts` | `IdentifierSchema`（拦截 Windows 保留设备名）、`PartitionIdSchema`、`RequestIdSchema`、`SubjectRoleSchema`、`BranchHeadOutputSchema`、`CharacterSummarySchema`、`StructuredProfileInputSchema`、`StructuredProfileOutputSchema`、`UserCardFactInputSchema`、`EmotionInputSchema`、`ProposalItemInputSchema`，以及全部 11 个工具的 `*InputSchema` / `*OutputSchema` |
 
 ## 二、记忆核心层（`src/memory/`）
 
@@ -75,6 +79,7 @@
 | 导出符号 | 文件 | 签名与用途 |
 | --- | --- | --- |
 | `recallContext` | `src/memory/recall.ts` | `(facade: PersistenceFacade, query: RecallQuery) => Promise<RecallResult>`：`MemoryCore.recall` 的底层实现 |
+| `loadActiveCommitments` | `src/memory/recall.ts`（`core.ts` 已重导出） | `(db: DatabaseSync, branchId: string, headGeneration: number, subject?: SubjectRole) => ActiveCommitmentSummary[]`：在 `read_both()` 快照内按可见性、完整 `hard_proof` 与状态机提取当前活跃承诺 |
 | `estimateTokens` | `src/memory/recall.ts` | `(text: string) => number`：中英文混合 Token 估算（CJK 1 token/字，ASCII 字母数字按 4 字符向上取整，其他符号 2 token） |
 | `commitProposals` | `src/memory/ledger-ops.ts` | `(facade: PersistenceFacade, input: ProposeInput, head: HostHead) => Promise<ProposeResult>`：编排幂等校验、锚点解析、核验与事务提交（同步写入 `retention_state`、`emotions` 与 `user_card_facts`） |
 | `applyMemoryMutation` | `src/memory/mutations.ts` | `(facade: PersistenceFacade, input: MutateMemoryInput, head: HostHead) => Promise<MutateMemoryResult>`：已持锁前提下执行改史级联失效 |

@@ -5,11 +5,14 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  AppendTurnOutputSchema,
   CreateCharacterOutputSchema,
   GetCharacterOutputSchema,
+  GetPendingTurnsOutputSchema,
   GetRuntimeStatusOutputSchema,
   ImportCharacterCardOutputSchema,
   ManageThreadOutputSchema,
+  MarkTurnsDigestedOutputSchema,
   ProposeMemoryOutputSchema,
   RecallContextOutputSchema,
 } from '../src/mcp/schemas.ts';
@@ -253,6 +256,97 @@ test('Agent E2E create_character, recent recall, VERSION_CONFLICT self-heal, and
   assert.ok(afterReset.userCardFacts.some((fact) => fact.factKey === 'name' && fact.value === '阿林'));
   assert.ok(!afterReset.emotionSummary?.some((bucket) => bucket.category === '期待'));
   assert.ok(afterReset.emotionSummary?.some((bucket) => bucket.category === '放松'));
+});
+
+test('Agent E2E async append_turn -> get_pending_turns -> propose_memory -> mark_turns_digested -> reset across stdio restarts', async (t) => {
+  const root = await withTempDirectory(t);
+  const characterId = 'async-cat';
+
+  const status = GetRuntimeStatusOutputSchema.parse(await runTool(root, 'get_runtime_status', {}));
+  assert.ok(status.capabilities.includes('append_turn'));
+  assert.ok(status.capabilities.includes('get_pending_turns'));
+  assert.ok(status.capabilities.includes('mark_turns_digested'));
+
+  await runTool(root, 'create_character', {
+    characterId,
+    name: '糯米',
+    description: '窗边晒太阳的布偶猫',
+  });
+
+  // Foreground fast append of two turns (no memory extraction).
+  const t1 = AppendTurnOutputSchema.parse(await runTool(root, 'append_turn', {
+    characterId,
+    userText: '我每周五晚上都会去看电影',
+    assistantText: '周五夜场很惬意呢。',
+  }));
+  const t2 = AppendTurnOutputSchema.parse(await runTool(root, 'append_turn', {
+    characterId,
+    userText: '嗯嗯，晚安啦',
+    assistantText: '晚安，做个好梦。',
+  }));
+
+  // Lightweight periodic check reports pending turns.
+  const summary1 = GetPendingTurnsOutputSchema.parse(await runTool(root, 'get_pending_turns', {
+    summaryOnly: true,
+  }));
+  assert.equal(summary1.hasPending, true);
+  assert.equal(summary1.pendingCount, 4);
+
+  // Subagent pulls full batch, proposes memory anchored to t1.userMid, and marks digested.
+  const detail = GetPendingTurnsOutputSchema.parse(await runTool(root, 'get_pending_turns', {
+    summaryOnly: false,
+    characterId,
+  }));
+  assert.equal(detail.messages?.length, 4);
+  assert.equal(detail.messages?.[0].mid, t1.userMid);
+  assert.equal(detail.messages?.[3].mid, t2.assistantMid);
+
+  ProposeMemoryOutputSchema.parse(await runTool(root, 'propose_memory', {
+    characterId,
+    requestId: 'e2e-async-digest-1',
+    anchorText: detail.messages![0].text,
+    hostMid: detail.messages![0].mid,
+    hostGeneration: detail.head!.generation,
+    hostPosition: detail.messages![0].ordinal,
+    expectedEvidenceVersion: detail.evidenceVersion,
+    proposals: [proposal('record', '每周五晚上都会去看电影')],
+  }));
+
+  MarkTurnsDigestedOutputSchema.parse(await runTool(root, 'mark_turns_digested', {
+    characterId,
+    generation: detail.head!.generation,
+    lastOrdinal: detail.messages![3].ordinal,
+    lastMid: detail.messages![3].mid,
+  }));
+
+  const summaryAfter = GetPendingTurnsOutputSchema.parse(await runTool(root, 'get_pending_turns', {
+    summaryOnly: true,
+  }));
+  assert.equal(summaryAfter.hasPending, false);
+  assert.equal(summaryAfter.pendingCount, 0);
+
+  // Reset generation and verify new turn in generation 2 is not skipped by old cursor.
+  const reset = ManageThreadOutputSchema.parse(await runTool(root, 'manage_thread', {
+    characterId,
+    action: 'reset',
+    ...headCas(t2.head),
+  }));
+  assert.equal(reset.generation, t2.head.generation + 1);
+
+  const gen2Turn = AppendTurnOutputSchema.parse(await runTool(root, 'append_turn', {
+    characterId,
+    userText: '今天换个口味喝热可可',
+    assistantText: '热可可也很暖和。',
+  }));
+  assert.equal(gen2Turn.head.generation, reset.generation);
+
+  const gen2Summary = GetPendingTurnsOutputSchema.parse(await runTool(root, 'get_pending_turns', {
+    summaryOnly: true,
+  }));
+  assert.equal(gen2Summary.hasPending, true);
+  assert.equal(gen2Summary.pendingCount, 2);
+  assert.equal(gen2Summary.branches[0].latestOrdinal, 1);
+  assert.equal(gen2Summary.branches[0].latestMid, gen2Turn.assistantMid);
 });
 
 function requireStableQuote<T extends { replay: boolean; experienceIds: string[] }>(result: T): T {
