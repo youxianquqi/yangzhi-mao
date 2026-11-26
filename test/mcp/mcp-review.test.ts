@@ -3,6 +3,10 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { sanitizeDiagnosticText, toStructuredError } from '../../src/mcp/errors.ts';
 import {
+  CharacterSummarySchema,
+  CreateCharacterInputSchema,
+  CreateCharacterOutputSchema,
+  GetRuntimeStatusOutputSchema,
   IdentifierSchema,
   ManageThreadOutputSchema,
   PartitionIdSchema,
@@ -29,6 +33,7 @@ test('B10 safe mode denies all MCP writes before changing storage', async (t) =>
     assert.equal(requireToolResult(await client.call('get_runtime_status')).safeMode, true);
     const quote = '书桌上放着信封';
     for (const [name, args] of [
+      ['create_character', { characterId: 'blocked-direct', name: '橘子', description: '橘猫' }],
       ['import_character_card', cardArguments('blocked-cat')],
       ['propose_memory', { ...scope, requestId: 'safe-mode-record', anchorText: quote, proposals: [proposal('record', quote)] }],
       ['manage_thread', { ...scope, action: 'reset', ...headCas(oldHead) }],
@@ -39,6 +44,7 @@ test('B10 safe mode denies all MCP writes before changing storage', async (t) =>
       assert.equal(error.retryable, false);
     }
     assert.deepEqual(await facade.chat.readHead(scope.characterId, scope.threadId, scope.partitionId), oldHead);
+    assert.equal(await facade.chat.getCharacter('blocked-direct'), null);
     assert.equal(await facade.chat.getCharacter('blocked-cat'), null);
     assert.equal(await facade.chat.getThread(scope.characterId, 'blocked-thread'), null);
     assert.equal(await facade.memory.readEvidenceVersion(), version);
@@ -217,6 +223,43 @@ test('MCP resolves unique legacy partition aliases and rejects an ambiguous mapp
     const refused = requireToolError(await client.call('recall_context', { ...scope, partitionId: 'storya' }));
     assert.equal(refused.code, 'STORAGE_ERROR');
     assert.equal(refused.field, 'partitionId');
+  } finally {
+    await client.shutdown();
+  }
+});
+
+test('create_character creates fenced character matching CharacterSummarySchema and rejects duplicates', async (t) => {
+  const { facade } = await openFixture(t);
+  assert.equal(CreateCharacterInputSchema.safeParse({ name: '  ', description: 'desc' }).success, false);
+  assert.equal(CreateCharacterInputSchema.safeParse({ name: '橘子', description: '橘猫', extra: 1 }).success, false);
+
+  const client = startFixtureClient({ facade, safeMode: false });
+  try {
+    await client.connect();
+    const status = GetRuntimeStatusOutputSchema.parse(requireToolResult(await client.call('get_runtime_status')));
+    assert.equal(status.capabilities.length, 8);
+    assert.ok(status.capabilities.includes('create_character'));
+
+    const created = CreateCharacterOutputSchema.parse(requireToolResult(await client.call('create_character', {
+      characterId: 'Mochi-Cat',
+      name: '麻薯',
+      description: '一只蹲在窗台晒太阳的白猫',
+      greeting: '早安，今天有阳光。',
+      structuredProfile: { identity: '窗台白猫', speechStyle: '简短温和' },
+      activePartitionId: 'Story1',
+    })));
+    assert.deepEqual(CharacterSummarySchema.parse(created), created);
+    assert.equal(created.characterId, 'mochi-cat');
+    assert.equal(created.activePartitionId, 'story1');
+    assert.equal(created.structuredProfile?.identity, '窗台白猫');
+
+    const dup = requireToolError(await client.call('create_character', {
+      characterId: 'mochi-cat',
+      name: '重复猫',
+      description: '不应覆盖',
+    }));
+    assert.equal(dup.code, 'CHARACTER_EXISTS');
+    assert.equal(dup.field, 'characterId');
   } finally {
     await client.shutdown();
   }

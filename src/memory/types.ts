@@ -66,6 +66,17 @@ export interface ExperienceEdge {
 
 export type ProposalAction = 'record' | 'commitment' | 'cancel' | 'fulfill' | 'correct' | 'link';
 
+export interface ProposalUserCardFact {
+  factKey: string;
+  value: unknown;
+}
+
+export interface ProposalEmotion {
+  category: string;
+  intensity: number;
+  confidence: number;
+}
+
 export interface Proposal {
   action: ProposalAction;
   targetId: string | null;
@@ -74,6 +85,8 @@ export interface Proposal {
   reason: string;
   topic?: string;
   subject?: SubjectRole;
+  userCardFacts?: readonly ProposalUserCardFact[];
+  emotions?: readonly ProposalEmotion[];
 }
 
 export interface VerifiedProposal {
@@ -83,6 +96,8 @@ export interface VerifiedProposal {
   reason: string;
   topic: string | null;
   subject: SubjectRole;
+  userCardFacts?: readonly ProposalUserCardFact[];
+  emotions?: readonly ProposalEmotion[];
 }
 
 export type VerifyRejectionCode =
@@ -176,6 +191,8 @@ export interface RecallQuery {
   recentMessageLimit?: number;
   maxCandidates?: number;
   roleCoreChars?: number;
+  provider?: string;
+  model?: string;
   expectedAuthEpoch?: number;
   signal?: AbortSignal;
 }
@@ -206,6 +223,26 @@ export interface RecallUserCardFact {
   occurredAt: number;
 }
 
+export interface RecallEmotionBucket {
+  subject: SubjectRole;
+  category: string;
+  intensity: number;
+  confidence: number;
+  sourceExpId: string;
+  occurredAt: number;
+  sampleCount: number;
+}
+
+export interface RetentionStateRecord {
+  expId: string;
+  branchId: string;
+  activation: number;
+  protected: boolean;
+  protectionReason: string | null;
+  lastReinforcedAt: number;
+  updatedVersion: number;
+}
+
 export interface AssembledRoleCore {
   characterId: string;
   name: string;
@@ -230,6 +267,7 @@ export interface RecallResult {
   evidence: RecallEvidenceItem[];
   chatHits: RecallChatHit[];
   userCardFacts: RecallUserCardFact[];
+  emotionSummary?: RecallEmotionBucket[];
   effectiveStates: Record<string, EffectiveExperienceState>;
   totalEstimatedTokens: number;
   tokenBudget: number;
@@ -366,9 +404,56 @@ export type ResetMemoryResult =
       currentEvidenceVersion: number;
     };
 
+export interface ReinforceMemoryInput {
+  characterId: string;
+  threadId: string;
+  partitionId: string;
+  expIds: readonly string[];
+  source?: string;
+  boost?: number;
+  realTimeMs?: number;
+  protected?: boolean;
+  protectionReason?: string | null;
+  expectedEvidenceVersion?: number;
+  skipFence?: boolean;
+}
+
+export type ReinforceMemoryResult =
+  | {
+      applied: true;
+      branchId: string;
+      evidenceVersion: number;
+      reinforcedIds: string[];
+    }
+  | {
+      applied: false;
+      code: 'VERSION_CONFLICT' | 'INVALID_INPUT' | 'TARGET_NOT_FOUND';
+      reason: string;
+      evidenceVersion: number;
+      currentEvidenceVersion: number;
+    };
+
+export interface RecordTokenCalibrationInput {
+  provider: string;
+  model: string;
+  estimatedTokens: number;
+  actualTokens: number;
+  now?: string;
+}
+
+export interface TokenCalibrationRecord {
+  provider: string;
+  model: string;
+  factor: number;
+  sampleCount: number;
+  updatedAt: string;
+}
+
 export interface MemoryCore {
   propose(input: ProposeInput): Promise<ProposeResult>;
   recall(query: RecallQuery): Promise<RecallResult>;
   mutate(input: MutateMemoryInput): Promise<MutateMemoryResult>;
   reset(input: ResetMemoryInput): Promise<ResetMemoryResult>;
+  reinforce(input: ReinforceMemoryInput): Promise<ReinforceMemoryResult>;
+  recordTokenCalibration(input: RecordTokenCalibrationInput): Promise<TokenCalibrationRecord>;
 }

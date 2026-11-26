@@ -25,6 +25,24 @@ const SCHEMA_SQL = readFileSync(new URL('./schema-v1.sql', import.meta.url), 'ut
 
 type LifecycleState = 'idle' | 'initializing' | 'open' | 'closing' | 'closed';
 
+function safeRollback(conn: DatabaseSync): void {
+  if (!conn.isOpen) return;
+  try {
+    conn.exec('ROLLBACK');
+  } catch {
+    // Expected during unwind when SQLite already auto-aborted or no transaction is active.
+  }
+}
+
+function safeClose(conn: DatabaseSync | null | undefined): void {
+  if (!conn || !conn.isOpen) return;
+  try {
+    conn.close();
+  } catch {
+    // Best-effort connection cleanup during shutdown or error unwind.
+  }
+}
+
 export interface SqliteLedgerStore {
   readonly dbPath: string;
   ensureOpen(): Promise<DatabaseSync>;
@@ -40,25 +58,60 @@ export interface SqliteLedgerStore {
   close(): Promise<void>;
 }
 
+function configureConnectionPragmas(conn: DatabaseSync): number {
+  conn.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
+  const currentVersion = Number(conn.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+  if (currentVersion !== 0 && currentVersion !== SCHEMA_VERSION) {
+    throw persistenceError('STORAGE_ERROR', `Unsupported SQLite schema version: ${currentVersion}`);
+  }
+  conn.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;');
+  return currentVersion;
+}
+
+function initializeFreshSchema(txDb: DatabaseSync, storeInstanceId: string): void {
+  const objectCount = Number(
+    txDb.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").get()?.count ?? 0,
+  );
+  if (objectCount !== 0) {
+    throw persistenceError('STORAGE_ERROR', 'Refusing to initialize a non-empty unversioned database.');
+  }
+  txDb.exec(SCHEMA_SQL);
+  const insertMeta = txDb.prepare('INSERT INTO store_meta (key, value) VALUES (?, ?)');
+  insertMeta.run('store_instance_id', storeInstanceId);
+  insertMeta.run('schema_version', String(SCHEMA_VERSION));
+  insertMeta.run('created_at', new Date().toISOString());
+  txDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+}
+
 function initializeDatabaseConnection(
   dbPath: string,
   storeInstanceId: string,
 ): DatabaseSync {
   const conn = new DatabaseSync(dbPath);
   try {
-    conn.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;');
-    const currentVersion = Number(conn.prepare('PRAGMA user_version').get()?.user_version ?? 0);
-    const objectCount = Number(
-      conn.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").get()?.count ?? 0,
-    );
-
-    if (currentVersion !== 0 && currentVersion !== SCHEMA_VERSION) {
-      throw persistenceError('STORAGE_ERROR', `Unsupported SQLite schema version: ${currentVersion}`);
-    }
-    if (currentVersion === 0 && objectCount !== 0) {
-      throw persistenceError('STORAGE_ERROR', 'Refusing to initialize a non-empty unversioned database.');
-    }
-    if (currentVersion === SCHEMA_VERSION) {
+    const currentVersion = configureConnectionPragmas(conn);
+    if (currentVersion === 0) {
+      const objectCount = Number(
+        conn.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").get()?.count ?? 0,
+      );
+      if (objectCount !== 0) {
+        throw persistenceError('STORAGE_ERROR', 'Refusing to initialize a non-empty unversioned database.');
+      }
+      executeSyncTransaction(conn, 'BEGIN IMMEDIATE', (txDb) => {
+        const lockedVersion = Number(txDb.prepare('PRAGMA user_version').get()?.user_version ?? 0);
+        if (lockedVersion === 0) {
+          initializeFreshSchema(txDb, storeInstanceId);
+        } else {
+          const existingId = txDb.prepare("SELECT value FROM store_meta WHERE key = 'store_instance_id'").get()?.value;
+          if (lockedVersion !== SCHEMA_VERSION || existingId !== storeInstanceId) {
+            throw persistenceError(
+              'STORE_INSTANCE_MISMATCH',
+              'Database initialized concurrently with a different schema or store instance.',
+            );
+          }
+        }
+      });
+    } else {
       const existingId = conn.prepare("SELECT value FROM store_meta WHERE key = 'store_instance_id'").get()?.value;
       if (existingId !== storeInstanceId) {
         throw persistenceError(
@@ -68,52 +121,9 @@ function initializeDatabaseConnection(
       }
     }
 
-    conn.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA temp_store = MEMORY;');
-
-    if (currentVersion === 0) {
-      conn.exec('BEGIN IMMEDIATE');
-      try {
-        const lockedVersion = Number(conn.prepare('PRAGMA user_version').get()?.user_version ?? 0);
-        if (lockedVersion === 0) {
-          const lockedObjects = Number(
-            conn.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").get()?.count ?? 0,
-          );
-          if (lockedObjects !== 0) {
-            throw persistenceError('STORAGE_ERROR', 'Refusing to initialize a non-empty unversioned database.');
-          }
-          conn.exec(SCHEMA_SQL);
-          const insertMeta = conn.prepare('INSERT INTO store_meta (key, value) VALUES (?, ?)');
-          insertMeta.run('store_instance_id', storeInstanceId);
-          insertMeta.run('schema_version', String(SCHEMA_VERSION));
-          insertMeta.run('created_at', new Date().toISOString());
-          conn.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
-        } else {
-          const existingId = conn.prepare("SELECT value FROM store_meta WHERE key = 'store_instance_id'").get()?.value;
-          if (lockedVersion !== SCHEMA_VERSION || existingId !== storeInstanceId) {
-            throw persistenceError(
-              'STORE_INSTANCE_MISMATCH',
-              'Database initialized concurrently with a different schema or store instance.',
-            );
-          }
-        }
-        conn.exec('COMMIT');
-      } catch (error) {
-        try {
-          conn.exec('ROLLBACK');
-        } catch {
-          // Preserve original initialization failure
-        }
-        throw error;
-      }
-    }
-
     return conn;
   } catch (error) {
-    try {
-      if (conn.isOpen) conn.close();
-    } catch {
-      // Ignore close failure during error unwind
-    }
+    safeClose(conn);
     throw error;
   }
 }
@@ -173,11 +183,7 @@ function executeSyncTransaction<T>(
     db.exec('COMMIT');
     return result;
   } catch (error) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // Preserve original failure
-    }
+    safeRollback(db);
     throw error;
   }
 }
@@ -230,11 +236,7 @@ export function createSqliteLedgerStore(
       assertOpenAllowed();
       const conn = initializeDatabaseConnection(dbPath, meta.storeInstanceId);
       if (closeRequested) {
-        try {
-          if (conn.isOpen) conn.close();
-        } catch {
-          // ignore
-        }
+        safeClose(conn);
         throw persistenceError('DATABASE_CLOSED', 'SQLite ledger store closed during initialization.');
       }
       db = conn;
@@ -318,27 +320,13 @@ export function createSqliteLedgerStore(
           if (snapshotClosed) return;
           snapshotClosed = true;
           activeSnapshots.delete(reader);
-          try {
-            if (reader.isOpen) {
-              try {
-                reader.exec('ROLLBACK');
-              } catch {
-                // Closing the read-only connection releases the snapshot.
-              }
-              reader.close();
-            }
-          } catch {
-            // ignore close cleanup errors
-          }
+          safeRollback(reader);
+          safeClose(reader);
         },
       };
     } catch (error) {
       activeSnapshots.delete(reader);
-      try {
-        if (reader.isOpen) reader.close();
-      } catch {
-        // ignore
-      }
+      safeClose(reader);
       throw error;
     }
   }
@@ -426,25 +414,12 @@ export function createSqliteLedgerStore(
       const conn = db?.isOpen ? db : new DatabaseSync(dbPath);
       const shouldAdopt = db !== conn;
       try {
-        conn.exec('PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA temp_store = MEMORY;');
-        const schemaVersion = Number(conn.prepare('PRAGMA user_version').get()?.user_version ?? 0);
-        if (schemaVersion !== 0 && schemaVersion !== SCHEMA_VERSION) {
-          throw persistenceError('STORAGE_ERROR', `Unsupported SQLite schema version: ${schemaVersion}`);
-        }
-        conn.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;');
+        configureConnectionPragmas(conn);
         assertOpenAllowed();
         executeSyncTransaction(conn, 'BEGIN IMMEDIATE', (txDb) => {
           const userVersion = Number(txDb.prepare('PRAGMA user_version').get()?.user_version ?? 0);
           if (userVersion === 0) {
-            const objectCount = Number(txDb.prepare("SELECT count(*) AS count FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").get()?.count ?? 0);
-            if (objectCount !== 0) {
-              throw persistenceError('STORAGE_ERROR', 'Refusing to initialize a non-empty unversioned database.');
-            }
-            txDb.exec(SCHEMA_SQL);
-            txDb.prepare('INSERT INTO store_meta (key, value) VALUES (?, ?)').run('store_instance_id', newStoreInstanceId);
-            txDb.prepare('INSERT INTO store_meta (key, value) VALUES (?, ?)').run('schema_version', String(SCHEMA_VERSION));
-            txDb.prepare('INSERT INTO store_meta (key, value) VALUES (?, ?)').run('created_at', new Date().toISOString());
-            txDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+            initializeFreshSchema(txDb, newStoreInstanceId);
           } else if (userVersion === SCHEMA_VERSION) {
             txDb
               .prepare(
@@ -464,12 +439,8 @@ export function createSqliteLedgerStore(
           state = 'open';
         }
       } catch (error) {
-        if (shouldAdopt && conn.isOpen) {
-          try {
-            conn.close();
-          } catch {
-            // ignore
-          }
+        if (shouldAdopt) {
+          safeClose(conn);
         }
         throw error;
       }
@@ -491,26 +462,10 @@ export function createSqliteLedgerStore(
       } finally {
         for (const snapshotConn of Array.from(activeSnapshots)) {
           activeSnapshots.delete(snapshotConn);
-          try {
-            if (snapshotConn.isOpen) {
-              try {
-                snapshotConn.exec('ROLLBACK');
-              } catch {
-                // ignore
-              }
-              snapshotConn.close();
-            }
-          } catch {
-            // ignore
-          }
+          safeRollback(snapshotConn);
+          safeClose(snapshotConn);
         }
-        if (db?.isOpen) {
-          try {
-            db.close();
-          } catch {
-            // ignore
-          }
-        }
+        safeClose(db);
         db = null;
         state = 'closed';
       }

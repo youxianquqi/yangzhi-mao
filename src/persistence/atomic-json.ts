@@ -4,9 +4,6 @@ import {
   lstatSync,
   mkdirSync,
   readFileSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
 } from 'node:fs';
 import { chmod, lstat, mkdir, readdir, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
@@ -210,25 +207,6 @@ export async function atomicWriteText(
     throw persistenceError('STORAGE_ERROR', `Atomic write failed for ${filePath}`, cause);
   } finally {
     await retryOnTransientFsError(() => rm(tempPath, { force: true })).catch(() => {});
-  }
-}
-
-export function atomicWriteTextSync(filePath: string, content: string): void {
-  const parent = dirname(filePath);
-  ensurePrivateDirSync(parent);
-  assertRegularOrMissingSync(filePath);
-  const tempPath = `${filePath}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    writeFileSync(tempPath, content, { flag: 'wx', mode: 0o600, flush: true });
-    retryOnTransientFsErrorSync(() => renameSync(tempPath, filePath));
-  } catch (cause) {
-    throw persistenceError('STORAGE_ERROR', `Sync atomic write failed for ${filePath}`, cause);
-  } finally {
-    try {
-      rmSync(tempPath, { force: true });
-    } catch {
-      // Best-effort cleanup of temp file
-    }
   }
 }
 

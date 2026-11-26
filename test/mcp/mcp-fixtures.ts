@@ -63,7 +63,7 @@ export function startFixtureClient(options: StartStdioMcpServerOptions) {
   let remainder = '';
   let diagnostics = '';
   let nextId = 2;
-  stdout.on('data', (chunk: NodeBuffer) => {
+  stdout.on('data', (chunk: Buffer) => {
     const lines = (remainder + chunk.toString('utf8')).split('\n');
     remainder = lines.pop() ?? '';
     for (const line of lines) {
@@ -72,7 +72,7 @@ export function startFixtureClient(options: StartStdioMcpServerOptions) {
       if (response.id !== undefined) replies.set(response.id, response);
     }
   });
-  stderr.on('data', (chunk: NodeBuffer) => { diagnostics += chunk.toString('utf8'); });
+  stderr.on('data', (chunk: Buffer) => { diagnostics += chunk.toString('utf8'); });
   const server = startStdioMcpServer({ ...options, stdin, stdout, stderr, registerSignals: false });
   async function responseFor(id: number) {
     const deadline = Date.now() + 5000;

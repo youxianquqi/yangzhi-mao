@@ -17,6 +17,8 @@
 
 ## 选最小充分方案
 
+- **仅服务 AI 对话，不做无 AI 降级**：本应用核心能力完全依托用户配置的 AI 服务（桌面端经 OpenAI 兼容 API、外部 Agent 经本地 stdio MCP），所有对话生成与记忆语义提取均由 AI 主导，Memory Core 仅作确定性验证与账本裁决。无可用 AI 时直接提示用户检查或完成配置，不提供离线/无 AI 降级对话，也不在代码层编写规则式 NLP 猜解兜底。
+
 遵守 [AGENTS.md](AGENTS.md) 的架构边界、回环安全、权限与磁盘契约，质量验证覆盖 TypeScript、`node:test`、Vitest 与 Playwright。核心守角色/剧情线/对话与 `ctx`，扩展显式启用，表现层不持账本写权。先列反例、恢复点与兼容范围；仅在相同约束与负载下具备净收益时引入额外索引、迁移或新常驻服务。
 
 日常改动结合 [AI_GUARDRAILS.md](AI_GUARDRAILS.md) 查相关护栏；查看部署与数据协议见 [ARCHITECTURE_V1.md](ARCHITECTURE_V1.md)；涉及跨域确认、权限撤销、历史迁移或模型结构变化时查阅 [七项架构决定](reference/M4-design-decisions.md)。

@@ -36,7 +36,7 @@ export const StructuredProfileInputSchema = StructuredProfileOutputSchema
   })
   .strict();
 
-const CharacterSummarySchema = z.object({
+export const CharacterSummarySchema = z.object({
   characterId: z.string(),
   name: z.string(),
   description: z.string(),
@@ -129,6 +129,8 @@ export const RecallContextInputSchema = z
     recentMessageLimit: z.number().int().min(0).max(100).optional(),
     maxCandidates: z.number().int().min(1).max(200).optional(),
     roleCoreChars: z.number().int().min(64).max(8000).optional(),
+    provider: z.string().trim().min(1).max(64).optional(),
+    model: z.string().trim().min(1).max(128).optional(),
   })
   .strict();
 
@@ -248,13 +250,43 @@ export const RecallContextOutputSchema = z.object({
       occurredAt: z.number().int(),
     }),
   ),
+  emotionSummary: z
+    .array(
+      z.object({
+        subject: SubjectRoleSchema,
+        category: z.string(),
+        intensity: z.number(),
+        confidence: z.number(),
+        sourceExpId: z.string(),
+        occurredAt: z.number().int(),
+        sampleCount: z.number().int(),
+      }),
+    )
+    .optional(),
   effectiveStates: z.record(z.string(), EffectiveStateOutputSchema),
   totalEstimatedTokens: z.number().int(),
   tokenBudget: z.number().int(),
 });
 
 // ----------------------------------------------------------------------------
-// 5. import_character_card
+// 5. create_character
+// ----------------------------------------------------------------------------
+
+export const CreateCharacterInputSchema = z
+  .object({
+    characterId: IdentifierSchema.optional(),
+    name: z.string().trim().min(1).max(200),
+    description: z.string().trim().min(1).max(16000),
+    greeting: z.string().trim().max(8000).optional(),
+    structuredProfile: StructuredProfileInputSchema.optional(),
+    activePartitionId: PartitionIdSchema.optional(),
+  })
+  .strict();
+
+export const CreateCharacterOutputSchema = CharacterSummarySchema;
+
+// ----------------------------------------------------------------------------
+// 6. import_character_card
 // ----------------------------------------------------------------------------
 
 export const ImportCharacterCardInputSchema = z
@@ -277,6 +309,24 @@ export const ImportCharacterCardOutputSchema = z.object({
 // 6. propose_memory
 // ----------------------------------------------------------------------------
 
+export const UserCardFactInputSchema = z
+  .object({
+    factKey: z.string().trim().min(1).max(128),
+    value: z.unknown().refine((val) => val !== undefined, 'value is required (use null to clear).'),
+  })
+  .strict();
+
+export const EmotionInputSchema = z
+  .object({
+    category: z
+      .string()
+      .trim()
+      .regex(/^[\p{L}\p{N}_:-]{1,32}$/u, 'Emotion category must be 1-32 word/tag characters.'),
+    intensity: z.number().finite().min(0).max(1),
+    confidence: z.number().finite().min(0).max(1),
+  })
+  .strict();
+
 export const ProposalItemInputSchema = z
   .object({
     action: z.enum(['record', 'commitment', 'cancel', 'fulfill', 'correct', 'link']),
@@ -286,6 +336,8 @@ export const ProposalItemInputSchema = z
     reason: z.string().min(1).max(512),
     topic: z.string().min(1).max(72).optional(),
     subject: z.literal('user').optional(),
+    userCardFacts: z.array(UserCardFactInputSchema).max(24).optional(),
+    emotions: z.array(EmotionInputSchema).max(8).optional(),
   })
   .strict();
 

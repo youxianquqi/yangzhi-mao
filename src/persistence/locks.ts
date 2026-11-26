@@ -2,7 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { link, lstat, rename, unlink, writeFile } from 'node:fs/promises';
 import { hostname } from 'node:os';
-import { dirname, join } from 'node:path';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   ensurePrivateDir,
@@ -10,7 +10,6 @@ import {
   isTransientWindowsFsError,
   readJsonFile,
   retryOnTransientFsError,
-  sha256Hex,
 } from './atomic-json.ts';
 import { type FenceScope, persistenceError } from './types.ts';
 
@@ -120,42 +119,76 @@ async function tryLink(candidatePath: string, targetPath: string): Promise<boole
   }
 }
 
+async function reclaimDeadLockFile(
+  targetPath: string,
+  expectedOwner: LockOwner,
+  reaperToken: string,
+): Promise<boolean> {
+  const quarantinePath = `${targetPath}.dead.${reaperToken}`;
+  try {
+    await retryOnTransientFsError(() => rename(targetPath, quarantinePath));
+  } catch (cause) {
+    if (isErrnoException(cause) && cause.code === 'ENOENT') return false;
+    throw cause;
+  }
+
+  const moved = await readOwner(quarantinePath);
+  if (moved?.token !== expectedOwner.token || !canProveDead(moved)) {
+    // Preserve unexpected data if a writer outside the lock protocol changed it.
+    if (moved && (await tryLink(quarantinePath, targetPath))) {
+      await unlinkAbsentOk(quarantinePath);
+    }
+    throw persistenceError('STORAGE_ERROR', 'Lock ownership changed during recovery.');
+  }
+  await unlinkAbsentOk(quarantinePath);
+  return true;
+}
+
+async function acquireReapGuard(
+  candidatePath: string,
+  guardPath: string,
+  reaperToken: string,
+): Promise<boolean> {
+  if (await tryLink(candidatePath, guardPath)) return true;
+  const guardOwner = await readOwner(guardPath);
+  if (guardOwner === null) return tryLink(candidatePath, guardPath);
+  if (!canProveDead(guardOwner)) return false;
+
+  // Serialize cleanup of this specific dead guard token so another contender cannot
+  // rename a newly acquired live guard after we observed the stale owner.
+  const cleanupGuardPath = `${guardPath}.${guardOwner.token}`;
+  if (!(await tryLink(candidatePath, cleanupGuardPath))) return false;
+  try {
+    const currentGuard = await readOwner(guardPath);
+    if (currentGuard) {
+      if (currentGuard.token !== guardOwner.token || !canProveDead(currentGuard)) return false;
+      if (!(await reclaimDeadLockFile(guardPath, guardOwner, reaperToken))) return false;
+    }
+  } finally {
+    await unlinkAbsentOk(cleanupGuardPath);
+  }
+
+  return tryLink(candidatePath, guardPath);
+}
+
 async function claimWithRecovery(
   candidatePath: string,
   targetPath: string,
   reaperOwner: LockOwner,
-  guardDepth = 0,
 ): Promise<boolean> {
   if (await tryLink(candidatePath, targetPath)) return true;
   const observed = await readOwner(targetPath);
   if (observed === null) return tryLink(candidatePath, targetPath);
   if (!canProveDead(observed)) return false;
 
-  // Serialize recovery of the main lock with its canonical guard. A dead guard
-  // is recovered under a guard keyed by its exact pathname and observed token,
-  // so a delayed reaper cannot move a live replacement of a reused pathname.
-  if (guardDepth >= 32) return false;
-  const guardPath = guardDepth === 0
-    ? `${targetPath}.reap`
-    : join(dirname(targetPath), `reap.${sha256Hex(JSON.stringify([targetPath, observed.token]))}.lock`);
-  if (!(await claimWithRecovery(candidatePath, guardPath, reaperOwner, guardDepth + 1))) return false;
+  const guardPath = `${targetPath}.reap`;
+  if (!(await acquireReapGuard(candidatePath, guardPath, reaperOwner.token))) return false;
 
   try {
     const current = await readOwner(targetPath);
     if (current) {
       if (current.token !== observed.token || !canProveDead(current)) return false;
-
-      const quarantinePath = `${targetPath}.dead.${reaperOwner.token}`;
-      await retryOnTransientFsError(() => rename(targetPath, quarantinePath));
-      const moved = await readOwner(quarantinePath);
-      if (moved?.token !== observed.token || !canProveDead(moved)) {
-        // Preserve unexpected data if a writer outside the lock protocol changed it.
-        if (moved && (await tryLink(quarantinePath, targetPath))) {
-          await unlinkAbsentOk(quarantinePath);
-        }
-        throw persistenceError('STORAGE_ERROR', 'Lock ownership changed during recovery.');
-      }
-      await unlinkAbsentOk(quarantinePath);
+      if (!(await reclaimDeadLockFile(targetPath, observed, reaperOwner.token))) return false;
     }
   } finally {
     await unlinkAbsentOk(guardPath);

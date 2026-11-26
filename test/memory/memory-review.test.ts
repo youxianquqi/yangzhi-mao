@@ -90,6 +90,7 @@ test('B9 and H9 cross-branch invalidation retires dependent projections and pres
     const dependent = requireAccepted(await core.propose(proposalInput(childScope, 'b9-dependent', '我喜欢绘图', {
       parentBranchId: branchId, forkStoryTurn: 2, additionalEdges: [proof],
       longTermScope: 'character_independent',
+      proposals: [{ ...proposal('record', '我喜欢绘图'), userCardFacts: [{ factKey: 'preference:绘图', value: true }] }],
     })));
     const alternate = requireAccepted(await core.propose(proposalInput(childScope, 'b9-alternate', '备用见证', {
       additionalEdges: [
@@ -278,4 +279,59 @@ test('H11 filler-prefixed dismissals and pronoun fragments cannot authorize chan
     assert.ok(!result.accepted);
     assert.equal(result.code, 'BARE_DISMISSAL');
   }
+});
+
+test('recent channel prioritizes active commitments, enforces closures/viewpoint, and respects budgets on empty queries', async (t) => {
+  const { facade, core, scope } = await openFixture(t);
+  const commitQuote = '我答应周日给窗台绿萝换盆';
+  const commit = requireAccepted(await core.propose(proposalInput(scope, 'recent-commit', commitQuote, {
+    occurredAt: 1,
+    proposals: [proposal('commitment', commitQuote)],
+  })));
+  const cancelledQuote = '我答应明天去借旧杂志';
+  const cancelled = requireAccepted(await core.propose(proposalInput(scope, 'recent-cancelled', cancelledQuote, {
+    occurredAt: 2,
+    proposals: [proposal('commitment', cancelledQuote)],
+  })));
+  const cancelAct = '我取消了明天去借旧杂志的计划';
+  requireAccepted(await core.propose(proposalInput(scope, 'recent-cancel-act', cancelAct, {
+    occurredAt: 3,
+    proposals: [proposal('cancel', cancelAct, cancelled.experienceIds[0])],
+  })));
+  const newerRecordQuote = '今天把书桌抽屉擦干净了';
+  const newerRecord = requireAccepted(await core.propose(proposalInput(scope, 'recent-record', newerRecordQuote, {
+    occurredAt: 4,
+  })));
+  const hiddenFromCat = requireAccepted(await core.propose(proposalInput(scope, 'recent-secret', '我心里偷偷记着备用钥匙位置', {
+    occurredAt: 5,
+    knownAtCat: null,
+  })));
+  const turn = await facade.chat.publishTurn({
+    ...scope, userText: commitQuote, assistantText: '好的', collectionEligible: true,
+  });
+
+  const userEmpty = await core.recall({ ...scope, subject: 'user', query: '' });
+  assert.equal(userEmpty.status, 'verified');
+  assert.equal(userEmpty.sufficiency, 'sufficient_exact');
+  assert.equal(userEmpty.evidence[0].experience.id, commit.experienceIds[0]);
+  assert.ok(userEmpty.evidence[0].matchedBy.includes('recent'));
+  const commitIdx = userEmpty.evidence.findIndex((item) => item.experience.id === commit.experienceIds[0]);
+  const newerIdx = userEmpty.evidence.findIndex((item) => item.experience.id === newerRecord.experienceIds[0]);
+  assert.ok(commitIdx >= 0 && newerIdx > commitIdx, 'Active commitment should precede newer non-commitment records');
+  assert.ok(userEmpty.evidence.some((item) => item.experience.id === hiddenFromCat.experienceIds[0]));
+
+  const catEmpty = await core.recall({ ...scope, subject: 'cat', query: '' });
+  assert.equal(catEmpty.status, 'verified');
+  assert.ok(!catEmpty.evidence.some((item) => item.experience.id === hiddenFromCat.experienceIds[0]));
+
+  const capped = await core.recall({ ...scope, subject: 'user', query: '', maxCandidates: 2 });
+  assert.equal(capped.sufficiency, 'sufficient_approx');
+  assert.equal(capped.evidence.length, 2);
+  assert.equal(capped.evidence[0].experience.id, commit.experienceIds[0]);
+
+  const earlierViewpoint = await core.recall({ ...scope, subject: 'user', query: '', viewpoint: 1 });
+  assert.equal(earlierViewpoint.sufficiency, 'sufficient_exact');
+  assert.ok(earlierViewpoint.evidence.some((item) => item.experience.id === commit.experienceIds[0]));
+  assert.ok(!earlierViewpoint.evidence.some((item) => item.experience.id === newerRecord.experienceIds[0]));
+  assert.ok(turn.userMid.length > 0);
 });

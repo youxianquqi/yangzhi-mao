@@ -46,7 +46,7 @@ flowchart TB
     subgraph AGENT["③ 外部 Agent · 独立进程"]
         HOST["Claude Code / Codex / Antigravity"]
         MCP["MCP SDK v2（@modelcontextprotocol/server）<br/>stdio / JSON-RPC"]
-        TOOLS["MCP Tools（5 工具）"]
+        TOOLS["MCP Tools（8 工具）"]
         MEMORY_M["Memory Core 实例 M<br/>read_both() + 确定性验证"]
         HOST <-->|"stdio"| MCP
         MCP --> TOOLS

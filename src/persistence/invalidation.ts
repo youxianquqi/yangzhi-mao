@@ -55,6 +55,9 @@ export function applyExperienceInvalidations(
   );
   const getCards = db.prepare('SELECT DISTINCT branch_id FROM user_card_facts WHERE source_exp_id = ? AND invalidated = 0');
   const invalidateCards = db.prepare('UPDATE user_card_facts SET invalidated = 1 WHERE source_exp_id = ?');
+  const clearRetentionProtection = db.prepare(
+    'UPDATE retention_state SET protected = 0, protection_reason = NULL, activation = 0.0, updated_version = ? WHERE exp_id = ?',
+  );
   const deleteFts = db.prepare("DELETE FROM chat_search_fts WHERE branch_id = ? AND doc_kind = 'experience' AND doc_id = ?");
   const deleteBigram = db.prepare("DELETE FROM search_bigrams WHERE branch_id = ? AND doc_kind = 'experience' AND doc_id = ?");
 
@@ -67,6 +70,7 @@ export function applyExperienceInvalidations(
     invalidateExperience.run(evidenceVersion, reason, id);
     for (const card of getCards.all(id)) scopeKeys.add(`card:${String(card.branch_id)}`);
     invalidateCards.run(id);
+    clearRetentionProtection.run(evidenceVersion, id);
     deleteFts.run(branchId, `exp:${id}`);
     deleteBigram.run(branchId, id);
     scopeKeys.add(`branch:${branchId}`);

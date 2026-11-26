@@ -8,6 +8,12 @@ import type {
   PartitionTimelineSnapshot,
 } from './json-chat-store.ts';
 import type { LockFence } from './locks.ts';
+import {
+  buildSearchTokens,
+  containsQueryGrams,
+  escapeFtsPhrase,
+  extractSearchBigrams,
+} from './search-tokens.ts';
 import type { SqliteLedgerStore } from './sqlite-ledger-store.ts';
 import {
   type ChatMessageIndexEntry,
@@ -22,8 +28,7 @@ import {
   persistenceError,
 } from './types.ts';
 
-const HAN_RUN_PATTERN = /[\u4e00-\u9fff\u3400-\u4dbf]+/g;
-const SHORT_ALNUM_PATTERN = /(?<![\p{L}\p{N}_])[a-z0-9]{1,2}(?![\p{L}\p{N}_])/giu;
+export { escapeFtsPhrase, extractSearchBigrams };
 
 export interface ParsedBranchId {
   characterId: string;
@@ -65,67 +70,6 @@ export function parseBranchId(branchId: string): ParsedBranchId {
     partitionId: normalizePartitionId(parts[1]),
     threadId: parts[2].toLowerCase(),
   };
-}
-
-export function extractSearchBigrams(text: string): string[] {
-  text = text.normalize('NFKC');
-  const grams = new Set<string>();
-  const hanRuns = text.match(HAN_RUN_PATTERN);
-  if (hanRuns) {
-    for (const run of hanRuns) {
-      for (let i = 0; i < run.length; i++) {
-        grams.add(run[i]);
-        if (i + 1 < run.length) {
-          grams.add(run.slice(i, i + 2));
-        }
-      }
-    }
-  }
-  const shortTokens = text.match(SHORT_ALNUM_PATTERN);
-  if (shortTokens) {
-    for (const token of shortTokens) {
-      grams.add(token.toLowerCase());
-    }
-  }
-  return Array.from(grams);
-}
-
-function escapeFtsPhrase(query: string): string {
-  return `"${query.replace(/"/g, '""')}"`;
-}
-
-function buildSearchTokens(query: string): { ftsQuery: string | null; bigrams: string[] } {
-  const trimmed = query.normalize('NFKC').trim();
-  if (!trimmed) return { ftsQuery: null, bigrams: [] };
-
-  const hanRuns = trimmed.match(HAN_RUN_PATTERN) ?? [];
-  const hasLongRun = hanRuns.some((r) => r.length >= 3);
-  const hasLongLatin = /[a-z0-9]{3,}/i.test(trimmed);
-  const ftsQuery = hasLongRun || hasLongLatin || trimmed.length >= 3 ? escapeFtsPhrase(trimmed) : null;
-
-  const bigrams: string[] = [];
-  for (const run of hanRuns) {
-    if (run.length === 1) {
-      bigrams.push(run);
-    } else {
-      for (let i = 0; i + 1 < run.length; i++) {
-        bigrams.push(run.slice(i, i + 2));
-      }
-    }
-  }
-  const exactShorts = trimmed.match(SHORT_ALNUM_PATTERN);
-  if (exactShorts) {
-    for (const tok of exactShorts) {
-      bigrams.push(tok.toLowerCase());
-    }
-  }
-
-  return { ftsQuery, bigrams: Array.from(new Set(bigrams)) };
-}
-
-function containsQueryGrams(body: string, queryGrams: readonly string[]): boolean {
-  const indexedGrams = new Set(extractSearchBigrams(body));
-  return queryGrams.every((gram) => indexedGrams.has(gram));
 }
 
 function upsertWatermarkInDb(

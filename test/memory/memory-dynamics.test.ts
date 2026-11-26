@@ -1,0 +1,272 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { estimateTokens, verifyProposals } from '../../src/memory/core.ts';
+import { headCas, openFixture, proposal, proposalInput, requireAccepted } from '../regression-fixtures.ts';
+
+test('retention_state protects commitments, card facts, and independent records, and releases on fulfill/cancel/invalidation', async (t) => {
+  const { facade, core, scope, branchId } = await openFixture(t);
+
+  const commitQuote = '我答应周六带相机去公园';
+  const commit = requireAccepted(await core.propose(proposalInput(scope, 'ret-commit', commitQuote, {
+    longTermScope: 'branch',
+    proposals: [proposal('commitment', commitQuote)],
+  })));
+
+  const cancelTargetQuote = '我答应周日顺路取快递';
+  const cancelTarget = requireAccepted(await core.propose(proposalInput(scope, 'ret-cancel-target', cancelTargetQuote, {
+    longTermScope: 'branch',
+    proposals: [proposal('commitment', cancelTargetQuote)],
+  })));
+
+  const cardQuote = '我喜欢喝热豆浆';
+  const cardExp = requireAccepted(await core.propose(proposalInput(scope, 'ret-card', cardQuote, {
+    longTermScope: 'branch',
+    proposals: [{ ...proposal('record', cardQuote), userCardFacts: [{ factKey: 'drink', value: '热豆浆' }] }],
+  })));
+
+  const indepQuote = '我住在地铁路口旁边';
+  const indepExp = requireAccepted(await core.propose(proposalInput(scope, 'ret-indep', indepQuote, {
+    longTermScope: 'character_independent',
+  })));
+
+  const plainBranchQuote = '今天桌面有点乱';
+  const plainBranch = requireAccepted(await core.propose(proposalInput(scope, 'ret-plain', plainBranchQuote, {
+    longTermScope: 'branch',
+  })));
+
+  let snap = facade.memory.openReadSnapshot(branchId);
+  try {
+    const readRow = (id: string) => {
+      const row = snap.db
+        .prepare('SELECT activation, protected, protection_reason FROM retention_state WHERE exp_id = ?')
+        .get(id);
+      return row ? { ...row } : undefined;
+    };
+    assert.deepEqual(readRow(commit.experienceIds[0]), {
+      activation: 1, protected: 1, protection_reason: 'active_commitment',
+    });
+    assert.deepEqual(readRow(cardExp.experienceIds[0]), {
+      activation: 1, protected: 1, protection_reason: 'user_card_fact',
+    });
+    assert.deepEqual(readRow(indepExp.experienceIds[0]), {
+      activation: 1, protected: 1, protection_reason: 'character_independent',
+    });
+    assert.deepEqual(readRow(plainBranch.experienceIds[0]), {
+      activation: 1, protected: 0, protection_reason: null,
+    });
+  } finally {
+    snap.close();
+  }
+
+  const fulfillQuote = '周六已经把相机带去公园拍完照了';
+  requireAccepted(await core.propose(proposalInput(scope, 'ret-fulfill', fulfillQuote, {
+    longTermScope: 'branch',
+    proposals: [proposal('fulfill', fulfillQuote, commit.experienceIds[0])],
+  })));
+
+  const cancelQuote = '我取消了周日顺路取快递的约定';
+  requireAccepted(await core.propose(proposalInput(scope, 'ret-cancel', cancelQuote, {
+    longTermScope: 'branch',
+    proposals: [proposal('cancel', cancelQuote, cancelTarget.experienceIds[0])],
+  })));
+
+  const head = await facade.chat.readHead(scope.characterId, scope.threadId, scope.partitionId);
+  await facade.chat.publishMutation({ ...scope, ...headCas(head), kind: 'reset' });
+  await core.reset({ ...scope, newGeneration: head.generation + 1 });
+
+  snap = facade.memory.openReadSnapshot(branchId);
+  try {
+    const readRow = (id: string) => {
+      const row = snap.db
+        .prepare('SELECT activation, protected, protection_reason FROM retention_state WHERE exp_id = ?')
+        .get(id);
+      return row ? { ...row } : undefined;
+    };
+    assert.equal(readRow(commit.experienceIds[0])?.protected, 0);
+    assert.equal(readRow(commit.experienceIds[0])?.protection_reason, null);
+    assert.equal(readRow(cancelTarget.experienceIds[0])?.protected, 0);
+    assert.equal(readRow(plainBranch.experienceIds[0])?.protected, 0);
+    assert.equal(readRow(plainBranch.experienceIds[0])?.activation, 0);
+    assert.equal(readRow(indepExp.experienceIds[0])?.protected, 1);
+  } finally {
+    snap.close();
+  }
+});
+
+test('time decay, protected weight, and reinforce affect low-budget recall ranking', async (t) => {
+  const { facade, core, scope, branchId } = await openFixture(t);
+  const oldMs = Date.now() - 30 * 86_400_000;
+
+  const decayedBranch = requireAccepted(await core.propose(proposalInput(scope, 'rank-old-branch', '书架上有一枚铜铃书签', {
+    occurredAt: 1,
+    realTimeMs: oldMs,
+    longTermScope: 'branch',
+  })));
+  const protectedOld = requireAccepted(await core.propose(proposalInput(scope, 'rank-old-protected', '书架上有一枚银铃书签', {
+    occurredAt: 2,
+    realTimeMs: oldMs,
+    longTermScope: 'character_independent',
+  })));
+
+  const query = '书签';
+  const full = await core.recall({ ...scope, subject: 'user', query });
+  const roleTokens = full.roleCore.estimatedTokens;
+  const protectedIdx = full.evidence.findIndex((item) => item.experience.id === protectedOld.experienceIds[0]);
+  const decayedIdx = full.evidence.findIndex((item) => item.experience.id === decayedBranch.experienceIds[0]);
+  assert.ok(protectedIdx >= 0 && decayedIdx > protectedIdx, 'Protected record should outrank decayed unprotected record');
+
+  const firstClosureTokens = full.evidence
+    .filter((item) => item.experience.id === protectedOld.experienceIds[0] || item.experience.id === protectedOld.anchorId)
+    .reduce((sum, item) => sum + item.estimatedTokens, 0);
+
+  const tightBudget = roleTokens + firstClosureTokens + 2;
+  const tight = await core.recall({ ...scope, subject: 'user', query, tokenBudget: tightBudget });
+  assert.ok(tight.evidence.some((item) => item.experience.id === protectedOld.experienceIds[0]));
+  assert.ok(!tight.evidence.some((item) => item.experience.id === decayedBranch.experienceIds[0]));
+
+  const reinforced = await core.reinforce({
+    ...scope,
+    expIds: [decayedBranch.experienceIds[0], decayedBranch.anchorId],
+    boost: 2.0,
+    protected: true,
+    protectionReason: 'manual_boost',
+  });
+  assert.equal(reinforced.applied, true);
+
+  const snap = facade.memory.openReadSnapshot(branchId);
+  try {
+    const row = snap.db
+      .prepare('SELECT activation, protected, protection_reason FROM retention_state WHERE exp_id = ?')
+      .get(decayedBranch.experienceIds[0]);
+    assert.equal(row?.activation, 3);
+    assert.equal(row?.protected, 1);
+    assert.equal(row?.protection_reason, 'manual_boost');
+  } finally {
+    snap.close();
+  }
+
+  const afterReinforce = await core.recall({ ...scope, subject: 'user', query, tokenBudget: tightBudget });
+  assert.ok(afterReinforce.evidence.some((item) => item.experience.id === decayedBranch.experienceIds[0]));
+
+  const missingTarget = await core.reinforce({ ...scope, expIds: ['nonexistent-exp'] });
+  assert.equal(missingTarget.applied, false);
+  assert.equal(missingTarget.code, 'TARGET_NOT_FOUND');
+});
+
+test('emotions validate unit intervals, aggregate by subject+category, respect visibility, and clear on invalidation', async (t) => {
+  const { facade, core, scope } = await openFixture(t);
+
+  for (const badEmotions of [
+    [{ category: 'joy', intensity: 1.5, confidence: 0.8 }],
+    [{ category: 'joy', intensity: 0.5, confidence: -0.1 }],
+    [{ category: 'bad tag with spaces', intensity: 0.5, confidence: 0.8 }],
+    [{ category: 'joy', intensity: 0.5, confidence: 0.8, extra: true }],
+    [{ category: 'joy', intensity: 0.5, confidence: 0.8 }, { category: 'joy', intensity: 0.6, confidence: 0.9 }],
+    Array.from({ length: 9 }, (_, i) => ({ category: `tag_${i}`, intensity: 0.5, confidence: 0.5 })),
+  ]) {
+    const res = verifyProposals([{ ...proposal('record', '今天天气不错'), emotions: badEmotions }], {
+      source: 'mcp:test',
+      branchId: `${scope.characterId}:${scope.partitionId}:${scope.threadId}`,
+      subject: 'user',
+      anchorText: '今天天气不错',
+    });
+    assert.equal(res.accepted, false);
+    assert.equal(res.code, 'INVALID_INPUT');
+  }
+
+  const userTurn = await facade.chat.publishTurn({
+    ...scope, userText: '收到你的明信片超开心', assistantText: '我也很期待', collectionEligible: true,
+  });
+  const userExp = requireAccepted(await core.propose(proposalInput(scope, 'emo-user-1', '收到你的明信片超开心', {
+    source: 'desktop',
+    hostMid: userTurn.userMid,
+    hostGeneration: userTurn.head.generation,
+    hostPosition: 0,
+    occurredAt: 1,
+    proposals: [{
+      ...proposal('record', '收到你的明信片超开心'),
+      emotions: [{ category: '开心', intensity: 0.8, confidence: 0.9 }],
+    }],
+  })));
+
+  requireAccepted(await core.propose(proposalInput(scope, 'emo-cat-1', '看到他拆信时眼睛亮了起来', {
+    source: 'desktop',
+    subject: 'cat',
+    occurredAt: 2,
+    longTermScope: 'character_independent',
+    proposals: [{
+      ...proposal('record', '看到他拆信时眼睛亮了起来'),
+      emotions: [{ category: '温暖', intensity: 0.7, confidence: 0.85 }],
+    }],
+  })));
+
+  const secretUserExp = requireAccepted(await core.propose(proposalInput(scope, 'emo-secret', '其实有点紧张不敢说', {
+    occurredAt: 3,
+    knownAtCat: null,
+    longTermScope: 'character_independent',
+    proposals: [{
+      ...proposal('record', '其实有点紧张不敢说'),
+      emotions: [{ category: '紧张', intensity: 0.9, confidence: 0.95 }],
+    }],
+  })));
+
+  const userRecall = await core.recall({ ...scope, subject: 'user', query: '' });
+  assert.ok(userRecall.emotionSummary?.some((b) => b.subject === 'user' && b.category === '开心' && b.sourceExpId === userExp.experienceIds[0]));
+  assert.ok(userRecall.emotionSummary?.some((b) => b.subject === 'cat' && b.category === '温暖'));
+  assert.ok(userRecall.emotionSummary?.some((b) => b.subject === 'user' && b.category === '紧张' && b.sourceExpId === secretUserExp.experienceIds[0]));
+
+  const catRecall = await core.recall({ ...scope, subject: 'cat', query: '' });
+  assert.ok(!catRecall.emotionSummary?.some((b) => b.category === '紧张'), 'Hidden experience emotions must not leak to cat subject');
+
+  const truncated = await facade.chat.publishMutation({
+    ...scope, ...headCas(userTurn.head), kind: 'truncate', fromOrdinal: 0,
+  });
+  await core.mutate({
+    ...scope, kind: 'truncate', fromOrdinal: 0, removedMids: truncated.removedMids,
+  });
+
+  const afterTruncate = await core.recall({ ...scope, subject: 'user', query: '' });
+  assert.ok(!afterTruncate.emotionSummary?.some((b) => b.sourceExpId === userExp.experienceIds[0]));
+  assert.ok(afterTruncate.emotionSummary?.some((b) => b.subject === 'cat' && b.category === '温暖'));
+});
+
+test('token_calibration reads persisted factor, updates smoothly, and clamps strictly within (0.1, 10.0)', async (t) => {
+  const { core, scope } = await openFixture(t);
+  await core.propose(proposalInput(scope, 'cal-1', '测试Token校准的回忆内容'));
+
+  const baseline = await core.recall({
+    ...scope, subject: 'user', query: '校准', provider: 'openai', model: 'gpt-4o-mini',
+  });
+  assert.equal(baseline.roleCore.estimatedTokens, estimateTokens(baseline.roleCore.renderedText));
+
+  const first = await core.recordTokenCalibration({
+    provider: 'openai', model: 'gpt-4o-mini', estimatedTokens: 100, actualTokens: 200,
+  });
+  assert.equal(first.factor, 2.0);
+  assert.equal(first.sampleCount, 1);
+
+  const second = await core.recordTokenCalibration({
+    provider: 'openai', model: 'gpt-4o-mini', estimatedTokens: 100, actualTokens: 150,
+  });
+  assert.equal(second.sampleCount, 2);
+  assert.ok(Math.abs(second.factor - 1.75) < 1e-9);
+
+  const lowClamp = await core.recordTokenCalibration({
+    provider: 'test-low', model: 'tiny', estimatedTokens: 10_000, actualTokens: 1,
+  });
+  assert.ok(lowClamp.factor > 0.1 && lowClamp.factor < 0.2);
+
+  const highClamp = await core.recordTokenCalibration({
+    provider: 'test-high', model: 'huge', estimatedTokens: 1, actualTokens: 10_000,
+  });
+  assert.ok(highClamp.factor > 9.0 && highClamp.factor < 10.0);
+
+  await core.recordTokenCalibration({
+    provider: 'exact-2x', model: 'm1', estimatedTokens: 100, actualTokens: 200,
+  });
+  const scaled = await core.recall({
+    ...scope, subject: 'user', query: '校准', provider: 'exact-2x', model: 'm1',
+  });
+  assert.equal(scaled.roleCore.estimatedTokens, baseline.roleCore.estimatedTokens * 2);
+  assert.ok(scaled.totalEstimatedTokens > baseline.totalEstimatedTokens);
+});

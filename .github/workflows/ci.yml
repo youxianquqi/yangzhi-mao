@@ -20,8 +20,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '22'
+          node-version: '26'
       - run: npm ci
-      - name: Check JavaScript syntax and JSDoc types (tsc --noEmit)
+      - name: TypeScript type check (tsc --noEmit)
         run: npm run check
       - run: npm test

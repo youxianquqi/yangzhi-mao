@@ -4,7 +4,7 @@ import { lstat, mkdir, readFile, symlink } from 'node:fs/promises';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { atomicWriteTextSync, readJsonFile } from '../../src/persistence/atomic-json.ts';
+import { atomicWriteText, readJsonFile, readJsonFileSync } from '../../src/persistence/atomic-json.ts';
 import { createPersistenceFacade, type VisibleSearchQuery } from '../../src/persistence/facade.ts';
 import { createJsonChatStore } from '../../src/persistence/json-chat-store.ts';
 import { createLockFence } from '../../src/persistence/locks.ts';
@@ -50,13 +50,13 @@ test('B3 close prevents a suspended rebind from opening a database', async (t) =
   const resume = deferred<void>();
   const originalLstat = fsPromises.lstat;
   const memoryDir = join(dir, 'memory');
-  fsPromises.lstat = async (path) => {
+  fsPromises.lstat = (async (path, opts) => {
     if (path === memoryDir) {
       entered.resolve();
       await resume.promise;
     }
-    return originalLstat(path);
-  };
+    return originalLstat(path, opts);
+  }) as typeof lstat;
   syncBuiltinESMExports();
   try {
     const rebind = ledger.rebindStoreInstance('fixture-next-instance');
@@ -157,15 +157,18 @@ test('H4 lock release retries transient owner reads and sync writes refuse symli
   const lockPath = join(dir, 'locks', 'thread.book.lock');
   const originalRead = fsPromises.readFile;
   let failures = 0;
-  fsPromises.readFile = async (path, encoding) => {
+  fsPromises.readFile = (async (
+    path: Parameters<typeof readFile>[0],
+    encoding?: Parameters<typeof readFile>[1],
+  ) => {
     if (path === lockPath && failures < 2) {
       failures++;
       const error = new Error('Transient test fault') as NodeJS.ErrnoException;
       error.code = failures === 1 ? 'EBUSY' : 'EPERM';
       throw error;
     }
-    return originalRead(path, encoding);
-  };
+    return encoding === undefined ? originalRead(path) : originalRead(path, encoding);
+  }) as typeof readFile;
   syncBuiltinESMExports();
   try {
     await release();
@@ -180,7 +183,8 @@ test('H4 lock release retries transient owner reads and sync writes refuse symli
   const alias = join(dir, 'alias');
   await mkdir(target, { recursive: true, mode: 0o700 });
   await symlink(target, alias, process.platform === 'win32' ? 'junction' : 'dir');
-  assert.throws(() => atomicWriteTextSync(alias, 'fixture'), /Refusing symlink/);
+  assert.throws(() => readJsonFileSync(alias), /Refusing symlink/);
+  await assert.rejects(() => atomicWriteText(alias, 'fixture'), /Refusing symlink/);
   assert.equal((await lstat(alias)).isSymbolicLink(), true);
 });
 

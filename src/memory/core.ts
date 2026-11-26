@@ -3,7 +3,9 @@ import { PersistenceError, type HostHead, type PersistenceFacade } from '../pers
 import {
   applyMemoryMutation,
   applyMemoryReset,
+  applyRetentionReinforcement,
   commitProposals,
+  recordTokenCalibrationTx,
 } from './ledger-ops.ts';
 import { recallContext } from './recall.ts';
 import type {
@@ -14,8 +16,12 @@ import type {
   ProposeResult,
   RecallQuery,
   RecallResult,
+  RecordTokenCalibrationInput,
+  ReinforceMemoryInput,
+  ReinforceMemoryResult,
   ResetMemoryInput,
   ResetMemoryResult,
+  TokenCalibrationRecord,
 } from './types.ts';
 
 export * from './types.ts';
@@ -30,8 +36,13 @@ export {
   commitProposals,
   applyMemoryMutation,
   applyMemoryReset,
-  collectHardProofCascadeInvalidations,
+  applyRetentionReinforcement,
+  recordTokenCalibrationTx,
 } from './ledger-ops.ts';
+export { computeEffectiveActivation } from './retention.ts';
+export { loadVisibleEmotionSummary } from './emotions.ts';
+export { readTokenCalibrationFactor } from './calibration.ts';
+export { collectHardProofCascadeInvalidations } from '../persistence/invalidation.ts';
 export { recallContext, estimateTokens } from './recall.ts';
 
 function readProposalBranches(
@@ -184,10 +195,25 @@ export function createMemoryCore(facade: PersistenceFacade): MemoryCore {
     });
   }
 
+  async function reinforce(input: ReinforceMemoryInput): Promise<ReinforceMemoryResult> {
+    if (input.skipFence) {
+      return applyRetentionReinforcement(facade, input);
+    }
+    return runThreadFenced([input.threadId], () => applyRetentionReinforcement(facade, input));
+  }
+
+  async function recordTokenCalibration(
+    input: RecordTokenCalibrationInput,
+  ): Promise<TokenCalibrationRecord> {
+    return recordTokenCalibrationTx(facade, input);
+  }
+
   return {
     propose,
     recall,
     mutate,
     reset,
+    reinforce,
+    recordTokenCalibration,
   };
 }

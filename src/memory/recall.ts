@@ -1,20 +1,22 @@
 import type { DatabaseSync } from 'node:sqlite';
-import {
-  extractSearchBigrams,
-  formatBranchId,
-} from '../persistence/facade.ts';
+import { formatBranchId } from '../persistence/facade.ts';
+import { extractQuerySearchTerms } from '../persistence/search-tokens.ts';
 import type {
   CharacterRecord,
   PersistenceFacade,
   StoredMessage,
 } from '../persistence/types.ts';
 import { persistenceError } from '../persistence/types.ts';
+import { readTokenCalibrationFactor } from './calibration.ts';
+import { loadVisibleEmotionSummary } from './emotions.ts';
 import { loadVisibleUserCardFacts, mapBranchRow, mapEdgeRow, mapExperienceRow } from './ledger-ops.ts';
+import { computeEffectiveActivation, loadVisibleRetentionStates } from './retention.ts';
 import type {
   AssembledRoleCore,
   EffectiveExperienceState,
   Experience,
   RecallChatHit,
+  RecallEmotionBucket,
   RecallEvidenceItem,
   RecallMatchOrigin,
   RecallQuery,
@@ -35,8 +37,6 @@ const DEFAULT_MAX_CANDIDATES = 48;
 const DEFAULT_ROLE_CORE_CHARS = 800;
 
 const CJK_CHAR_PATTERN = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u;
-const HAN_RUN_PATTERN = /[\u4e00-\u9fff\u3400-\u4dbf]+/g;
-const LATIN_TOKEN_PATTERN = /[a-z0-9]+/gi;
 
 export function estimateTokens(text: string): number {
   let count = 0;
@@ -61,66 +61,17 @@ export function estimateTokens(text: string): number {
   return count + Math.ceil(run / 4);
 }
 
-function escapeFtsPhrase(phrase: string): string {
-  return `"${phrase.replace(/"/g, '""')}"`;
-}
-
-function extractQuerySearchTerms(query: string): {
-  trimmed: string;
-  ftsPhrases: string[];
-  bigrams: string[];
-  substrings: string[];
-} {
-  const trimmed = query.normalize('NFKC').trim();
-  if (!trimmed) {
-    return { trimmed: '', ftsPhrases: [], bigrams: [], substrings: [] };
+function isFtsSyntaxError(error: unknown): boolean {
+  if (!(error instanceof Error)) return false;
+  const sqliteErr = error as Error & { errcode?: unknown };
+  // Only fall back on SQLite query syntax errors (SQLITE_ERROR = 1);
+  // database/I/O errors such as SQLITE_BUSY or SQLITE_CORRUPT must propagate.
+  if (sqliteErr.errcode !== undefined && sqliteErr.errcode !== 1) {
+    return false;
   }
-
-  const ftsSet = new Set<string>();
-  const bigramSet = new Set<string>();
-  const substringSet = new Set<string>([trimmed.toLowerCase()]);
-
-  const hanRuns = trimmed.match(HAN_RUN_PATTERN) ?? [];
-  for (const run of hanRuns) {
-    substringSet.add(run);
-    if (run.length >= 3) {
-      ftsSet.add(escapeFtsPhrase(run));
-    }
-    if (run.length === 1) {
-      bigramSet.add(run);
-    } else {
-      for (let i = 0; i + 1 < run.length; i++) {
-        bigramSet.add(run.slice(i, i + 2));
-      }
-    }
-  }
-
-  const latinTokens = trimmed.match(LATIN_TOKEN_PATTERN) ?? [];
-  for (const tok of latinTokens) {
-    const lower = tok.toLowerCase();
-    substringSet.add(lower);
-    if (lower.length >= 3) {
-      ftsSet.add(escapeFtsPhrase(lower));
-    } else {
-      bigramSet.add(lower);
-    }
-  }
-
-  if (trimmed.length >= 3) {
-    ftsSet.add(escapeFtsPhrase(trimmed));
-  }
-  for (const gram of extractSearchBigrams(trimmed)) {
-    if (gram.length >= 2 || hanRuns.some((r) => r.length === 1 && r === gram)) {
-      bigramSet.add(gram);
-    }
-  }
-
-  return {
-    trimmed,
-    ftsPhrases: Array.from(ftsSet),
-    bigrams: Array.from(bigramSet),
-    substrings: Array.from(substringSet).filter((s) => s.length > 0),
-  };
+  return /^(?:fts5:\s*(?:syntax|parse)\s+error|unterminated string|unknown special query|no such column)/i.test(
+    error.message,
+  );
 }
 
 function assembleRoleCore(
@@ -216,25 +167,29 @@ function runSnapshotSearch(
   };
 
   // 1. FTS5 trigram recall (>= 3-char runs)
-  for (const phrase of ftsPhrases) {
-    try {
-      const ftsRows = db
-        .prepare(
-          `SELECT doc_id, doc_kind FROM chat_search_fts ` +
-            `WHERE branch_id IN (${branchPlaceholders}) AND chat_search_fts MATCH ?`,
-        )
-        .all(...lineageBranchIds, phrase);
-      for (const row of ftsRows) {
-        const docKind = String(row.doc_kind);
-        const rawId = String(row.doc_id).replace(/^(?:chat|exp):/, '');
-        if (docKind === 'experience') {
-          recordExpHit(rawId, 'fts', 3);
-        } else if (docKind === 'chat') {
-          recordChatHit(rawId, 'fts', 3);
+  if (ftsPhrases.length > 0) {
+    const ftsStmt = db.prepare(
+      `SELECT doc_id, doc_kind FROM chat_search_fts ` +
+        `WHERE branch_id IN (${branchPlaceholders}) AND chat_search_fts MATCH ?`,
+    );
+    for (const phrase of ftsPhrases) {
+      try {
+        const ftsRows = ftsStmt.all(...lineageBranchIds, phrase);
+        for (const row of ftsRows) {
+          const docKind = String(row.doc_kind);
+          const rawId = String(row.doc_id).replace(/^(?:chat|exp):/, '');
+          if (docKind === 'experience') {
+            recordExpHit(rawId, 'fts', 3);
+          } else if (docKind === 'chat') {
+            recordChatHit(rawId, 'fts', 3);
+          }
         }
+      } catch (error) {
+        if (!isFtsSyntaxError(error)) {
+          throw error;
+        }
+        // Malformed FTS5 query syntax falls back cleanly to bigrams & substring.
       }
-    } catch {
-      // Malformed FTS5 query syntax falls back cleanly to bigrams & substring.
     }
   }
 
@@ -321,13 +276,14 @@ function chargeQuote(
   coverage: Map<string, string[]>,
   identity: string,
   quote: string,
+  countTokens: (text: string) => number = estimateTokens,
 ): number {
   const prior = coverage.get(identity) ?? [];
   if (prior.some((text) => text.includes(quote))) return 0;
   const retained = prior.filter((text) => !quote.includes(text));
   coverage.set(identity, [...retained, quote]);
-  const replacedCost = prior.reduce((total, text) => total + (quote.includes(text) ? estimateTokens(text) : 0), 0);
-  return Math.max(0, estimateTokens(quote) - replacedCost);
+  const replacedCost = prior.reduce((total, text) => total + (quote.includes(text) ? countTokens(text) : 0), 0);
+  return Math.max(0, countTokens(quote) - replacedCost);
 }
 
 function chatQuoteIdentity(branchId: string, generation: number, mid: string): string {
@@ -368,6 +324,17 @@ export async function recallContext(
     (ctx) => {
       query.signal?.throwIfAborted();
       const db = ctx.snapshot.db;
+      const calibrationFactor = readTokenCalibrationFactor(db, query.provider, query.model);
+      const countTokens = (text: string): number =>
+        calibrationFactor === 1 ? estimateTokens(text) : Math.ceil(estimateTokens(text) * calibrationFactor);
+      const calibratedRoleCore: AssembledRoleCore =
+        calibrationFactor === 1
+          ? roleCore
+          : {
+              ...roleCore,
+              estimatedTokens: Math.ceil(roleCore.estimatedTokens * calibrationFactor),
+            };
+
       const branchRows = db
         .prepare(
           'SELECT branch_id, character_id, partition_id, thread_id, parent_branch_id, fork_story_turn, hidden, created_at ' +
@@ -383,25 +350,40 @@ export async function recallContext(
       if (lineageBranchIds.length === 0) {
         return {
           viewpoint: query.viewpoint ?? 0,
+          roleCore: calibratedRoleCore,
           recentMessages: [] as StoredMessage[],
           evidence: [] as RecallEvidenceItem[],
           chatHits: [] as RecallChatHit[],
           userCardFacts: [] as RecallUserCardFact[],
+          emotionSummary: [] as RecallEmotionBucket[],
           effectiveStates: {} as Record<string, EffectiveExperienceState>,
           sufficiency: 'insufficient' as SufficiencyState,
-          totalEstimatedTokens: roleCore.estimatedTokens,
+          totalEstimatedTokens: calibratedRoleCore.estimatedTokens,
         };
       }
 
       const placeholders = lineageBranchIds.map(() => '?').join(', ');
+      const knownColumn = ctx.subject === 'user' ? 'known_at_user' : 'known_at_cat';
+      const branchLimits = Array.from(lineageLimits.values());
+      const branchVisibilityClauses = branchLimits
+        .map(() => `(branch_id = ? AND occurred_at >= ? AND occurred_at <= ? AND ${knownColumn} <= ?)`)
+        .join(' OR ');
+      const branchVisibilityParams = branchLimits.flatMap((limit) => [
+        limit.branchId,
+        limit.from,
+        limit.to,
+        limit.to,
+      ]);
       const expRows = db
         .prepare(
           `SELECT id, branch_id, origin_kind, source_actor, subject, event_type, quote, topic, target_status, ` +
             `host_generation, host_mid, host_position, occurred_at, known_at_user, known_at_cat, real_time_ms, ` +
             `auth_epoch, long_term_scope, created_version, invalidated, invalidated_version, invalidated_reason ` +
-            `FROM experiences WHERE branch_id IN (${placeholders}) AND invalidated = 0`,
+            `FROM experiences ` +
+            `WHERE invalidated = 0 AND ${knownColumn} IS NOT NULL AND ${knownColumn} >= occurred_at ` +
+            `AND (${branchVisibilityClauses})`,
         )
-        .all(...lineageBranchIds);
+        .all(...branchVisibilityParams);
       const allExps = expRows.map((row) => mapExperienceRow(row as Record<string, unknown>));
 
       const activeGenerationByBranch = new Map<string, number>(
@@ -467,25 +449,51 @@ export async function recallContext(
         const foldedVal = JSON.stringify(fact.value).normalize('NFKC').toLowerCase();
         return queryTerms.substrings.some((sub) => foldedKey.includes(sub) || foldedVal.includes(sub));
       });
-      const seedIds = [...new Set([...expHits.keys(), ...matchedCardFacts.map((fact) => fact.sourceExpId)])]
-        .sort((a, b) => (expHits.get(b)?.score ?? 0) - (expHits.get(a)?.score ?? 0));
 
-      let usedTokens = roleCore.estimatedTokens;
+      const maxVisibleTurn = visibleExps.reduce(
+        (max, exp) => Math.max(max, exp.occurredAt),
+        0,
+      );
+      const referenceTurn = ctx.viewpoint ?? maxVisibleTurn;
+      const nowMs = Date.now();
+      const retentionMap = loadVisibleRetentionStates(db, lineageBranchIds);
+      const retentionScoreOf = (exp: Experience): number => {
+        const retention = retentionMap.get(exp.id);
+        const activation = computeEffectiveActivation(exp, retention, referenceTurn, nowMs);
+        const protectedBonus = retention?.protected ? 0.5 : 0;
+        return activation + protectedBonus;
+      };
+      const seedRankScore = (id: string): number => {
+        const base = expHits.get(id)?.score ?? 0;
+        const exp = visibleMap.get(id);
+        return exp ? base + retentionScoreOf(exp) : base;
+      };
+      const seedIds = [...new Set([...expHits.keys(), ...matchedCardFacts.map((fact) => fact.sourceExpId)])]
+        .sort((a, b) => seedRankScore(b) - seedRankScore(a));
+
+      let usedTokens = calibratedRoleCore.estimatedTokens;
       let quoteCoverage = new Map<string, string[]>();
       const selectedEvidence: RecallEvidenceItem[] = [];
       const selectedIds = new Set<string>();
       let missingRequired = false;
-      for (const seedId of seedIds) {
-        if (selectedIds.has(seedId)) continue;
+      let droppedOptional = false;
+
+      const trySelectClosure = (
+        seedId: string,
+        seedOrigin: RecallMatchOrigin | null,
+        fallbackScore: number,
+        onSkip: () => void,
+      ): void => {
+        if (selectedIds.has(seedId)) return;
         const closure = collectClosureIds(seedId, proofs, effects, stateMap);
         if (closure === null) {
-          missingRequired = true;
-          continue;
+          onSkip();
+          return;
         }
         const added = closure.filter((id) => !selectedIds.has(id));
         if (selectedIds.size + added.length > maxCandidates) {
-          missingRequired = true;
-          continue;
+          onSkip();
+          return;
         }
         const pendingCoverage = new Map(quoteCoverage);
         let addedTokens = 0;
@@ -493,21 +501,26 @@ export async function recallContext(
           const experience = visibleMap.get(id)!;
           const effectiveStatus = stateMap.get(id)!.status;
           const hit = expHits.get(id);
+          const matchedBy: RecallMatchOrigin[] = hit
+            ? [...hit.origins]
+            : id === seedId && seedOrigin !== null
+              ? [seedOrigin]
+              : ['state_edge'];
           const metadata = `[${experience.occurredAt}|${experience.subject}|${experience.eventType}|${effectiveStatus}] `;
-          const estimatedTokens = estimateTokens(metadata) +
-            chargeQuote(pendingCoverage, evidenceIdentity(experience), experience.quote);
+          const estimatedTokens = countTokens(metadata) +
+            chargeQuote(pendingCoverage, evidenceIdentity(experience), experience.quote, countTokens);
           addedTokens += estimatedTokens;
           return {
             experience,
             effectiveStatus,
-            matchedBy: hit ? [...hit.origins] : ['state_edge'],
-            score: hit?.score ?? 0.5,
+            matchedBy,
+            score: hit?.score ?? fallbackScore,
             estimatedTokens,
           };
         });
         if (usedTokens + addedTokens > tokenBudget) {
-          missingRequired = true;
-          continue;
+          onSkip();
+          return;
         }
         quoteCoverage = pendingCoverage;
         usedTokens += addedTokens;
@@ -515,14 +528,26 @@ export async function recallContext(
           selectedIds.add(item.experience.id);
           selectedEvidence.push(item);
         }
+      };
+
+      for (const seedId of seedIds) {
+        trySelectClosure(seedId, null, 0.5, () => {
+          missingRequired = true;
+        });
       }
+      const queryEvidenceCount = selectedEvidence.length;
 
       const retainedRecent: StoredMessage[] = [];
       const recentSlice = recentLimit > 0 ? activeMessages.slice(-recentLimit) : [];
       for (let i = recentSlice.length - 1; i >= 0; i--) {
         const msg = recentSlice[i];
         const pendingCoverage = new Map(quoteCoverage);
-        const cost = chargeQuote(pendingCoverage, chatQuoteIdentity(ctx.branchId, ctx.head.generation, msg.mid), msg.text) + 4;
+        const cost = chargeQuote(
+          pendingCoverage,
+          chatQuoteIdentity(ctx.branchId, ctx.head.generation, msg.mid),
+          msg.text,
+          countTokens,
+        ) + 4;
         if (usedTokens + cost > tokenBudget) break;
         usedTokens += cost;
         quoteCoverage = pendingCoverage;
@@ -530,12 +555,16 @@ export async function recallContext(
       }
 
       const chatHits: RecallChatHit[] = [];
-      let droppedOptional = false;
       for (const [mid, hit] of rawChatHits) {
         const message = activeByMid.get(mid);
         if (!message) continue;
         const pendingCoverage = new Map(quoteCoverage);
-        const cost = chargeQuote(pendingCoverage, chatQuoteIdentity(ctx.branchId, ctx.head.generation, mid), message.text) + 4;
+        const cost = chargeQuote(
+          pendingCoverage,
+          chatQuoteIdentity(ctx.branchId, ctx.head.generation, mid),
+          message.text,
+          countTokens,
+        ) + 4;
         if (usedTokens + cost > tokenBudget) {
           droppedOptional = true;
           continue;
@@ -553,27 +582,72 @@ export async function recallContext(
       }
       chatHits.sort((a, b) => b.ordinal - a.ordinal);
 
+      // Supplement remaining budget (or empty opening queries) with active commitments then retention-ranked active experiences.
+      if ((!queryTerms.trimmed || usedTokens < tokenBudget) && selectedIds.size < maxCandidates) {
+        const isUtterance = (exp: Experience) =>
+          exp.eventType === 'user_utterance' || exp.eventType === 'assistant_utterance';
+        const recentCandidates = visibleExps
+          .filter((exp) => !selectedIds.has(exp.id) && stateMap.get(exp.id)?.status === 'active')
+          .sort((a, b) => {
+            const aCommit = a.eventType === 'commitment' ? 1 : 0;
+            const bCommit = b.eventType === 'commitment' ? 1 : 0;
+            if (bCommit !== aCommit) return bCommit - aCommit;
+            const scoreDiff = retentionScoreOf(b) - retentionScoreOf(a);
+            if (Math.abs(scoreDiff) > 1e-9) return scoreDiff;
+            if (b.occurredAt !== a.occurredAt) return b.occurredAt - a.occurredAt;
+            if (b.createdVersion !== a.createdVersion) return b.createdVersion - a.createdVersion;
+            const utteranceDiff = Number(isUtterance(a)) - Number(isUtterance(b));
+            if (utteranceDiff !== 0) return utteranceDiff;
+            return a.id.localeCompare(b.id);
+          });
+
+        for (const candidate of recentCandidates) {
+          if (selectedIds.has(candidate.id)) continue;
+          if (selectedIds.size >= maxCandidates) {
+            if (!queryTerms.trimmed) droppedOptional = true;
+            break;
+          }
+          trySelectClosure(
+            candidate.id,
+            'recent',
+            candidate.eventType === 'commitment' ? 1.0 : 0.5,
+            () => {
+              if (!queryTerms.trimmed) droppedOptional = true;
+            },
+          );
+        }
+      }
+
       const cardFacts = matchedCardFacts.filter((fact) => selectedIds.has(fact.sourceExpId));
+      const emotionSummary = loadVisibleEmotionSummary(
+        db,
+        lineageBranchIds,
+        visibleIds,
+        proofs,
+        stateMap,
+        referenceTurn,
+        nowMs,
+      );
       const effectiveStatesRecord: Record<string, EffectiveExperienceState> = Object.fromEntries(
         [...selectedIds].map((id) => [id, stateMap.get(id)!]),
       );
-      const sufficientData = selectedEvidence.length > 0 || chatHits.length > 0 || cardFacts.length > 0;
+      const sufficientData = queryTerms.trimmed
+        ? queryEvidenceCount > 0 || chatHits.length > 0 || cardFacts.length > 0
+        : selectedEvidence.length > 0 || chatHits.length > 0 || cardFacts.length > 0;
       const sufficiency: SufficiencyState = missingRequired || !sufficientData
         ? 'insufficient'
         : droppedOptional || roleCoreTruncated
           ? 'sufficient_approx'
           : 'sufficient_exact';
-      const maxVisibleTurn = visibleExps.reduce(
-        (max, exp) => Math.max(max, exp.occurredAt),
-        0,
-      );
 
       return {
         viewpoint: query.viewpoint ?? maxVisibleTurn,
+        roleCore: calibratedRoleCore,
         recentMessages: retainedRecent,
         evidence: selectedEvidence,
         chatHits,
         userCardFacts: cardFacts,
+        emotionSummary,
         effectiveStates: effectiveStatesRecord,
         sufficiency,
         totalEstimatedTokens: usedTokens,
@@ -611,11 +685,12 @@ export async function recallContext(
     viewpoint: readResult.value.viewpoint,
     evidenceVersion: readResult.evidenceVersion,
     head: readResult.head,
-    roleCore,
+    roleCore: readResult.value.roleCore,
     recentMessages: readResult.value.recentMessages,
     evidence: readResult.value.evidence,
     chatHits: readResult.value.chatHits,
     userCardFacts: readResult.value.userCardFacts,
+    emotionSummary: readResult.value.emotionSummary,
     effectiveStates: readResult.value.effectiveStates,
     totalEstimatedTokens: readResult.value.totalEstimatedTokens,
     tokenBudget,

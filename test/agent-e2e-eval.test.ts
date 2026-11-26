@@ -5,17 +5,28 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
+  CreateCharacterOutputSchema,
+  GetCharacterOutputSchema,
+  GetRuntimeStatusOutputSchema,
   ImportCharacterCardOutputSchema,
   ManageThreadOutputSchema,
   ProposeMemoryOutputSchema,
   RecallContextOutputSchema,
 } from '../src/mcp/schemas.ts';
-import { cardArguments, handshakeFrames, requireToolResult, toolFrame, wireFrames, type RpcResponse } from './mcp/mcp-fixtures.ts';
+import {
+  cardArguments,
+  handshakeFrames,
+  requireToolError,
+  requireToolResult,
+  toolFrame,
+  wireFrames,
+  type RpcResponse,
+} from './mcp/mcp-fixtures.ts';
 import { headCas, proposal, within, withTempDirectory } from './regression-fixtures.ts';
 
 const serverPath = fileURLToPath(new URL('../src/mcp/server.ts', import.meta.url));
 
-async function runTool(root: string, name: string, args: object) {
+async function runToolResponse(root: string, name: string, args: object): Promise<RpcResponse> {
   const input = join(root, 'stdin.jsonl');
   const output = join(root, 'stdout.jsonl');
   const diagnostics = join(root, 'stderr.log');
@@ -54,7 +65,11 @@ async function runTool(root: string, name: string, args: object) {
   assert.ok(frames.find((frame) => frame.id === 1)?.result);
   const result = frames.find((frame) => frame.id === 2);
   assert.ok(result);
-  return requireToolResult(result);
+  return result;
+}
+
+async function runTool(root: string, name: string, args: object) {
+  return requireToolResult(await runToolResponse(root, name, args));
 }
 
 test('Stage 5 Agent eval imports, remembers, replays and resets through restarted stdio processes', async (t) => {
@@ -62,14 +77,26 @@ test('Stage 5 Agent eval imports, remembers, replays and resets through restarte
   const characterId = 'agent-cat';
   const imported = ImportCharacterCardOutputSchema.parse(await runTool(root, 'import_character_card', cardArguments(characterId)));
   assert.equal(imported.character.name, '铃铛');
-  const remember = async (requestId: string, anchorText: string, longTermScope: 'branch' | 'character_independent') =>
+  const remember = async (
+    requestId: string,
+    anchorText: string,
+    longTermScope: 'branch' | 'character_independent',
+    userCardFacts?: Array<{ factKey: string; value: unknown }>,
+  ) =>
     ProposeMemoryOutputSchema.parse(await runTool(root, 'propose_memory', {
-      characterId, requestId, anchorText, longTermScope, proposals: [proposal('record', anchorText)],
+      characterId,
+      requestId,
+      anchorText,
+      longTermScope,
+      proposals: [{ ...proposal('record', anchorText), ...(userCardFacts ? { userCardFacts } : {}) }],
     }));
   const recall = async (query: string) => RecallContextOutputSchema.parse(await runTool(root, 'recall_context', { characterId, query }));
 
-  const identity = requireStableQuote(await remember('e2e-identity', '我叫小雨', 'character_independent'));
-  const replay = await remember('e2e-identity', '我叫小雨', 'character_independent');
+  const identityFacts = [{ factKey: 'name', value: '小雨' }];
+  const identity = requireStableQuote(
+    await remember('e2e-identity', '我叫小雨', 'character_independent', identityFacts),
+  );
+  const replay = await remember('e2e-identity', '我叫小雨', 'character_independent', identityFacts);
   assert.equal(replay.replay, true);
   assert.equal(replay.evidenceVersion, identity.evidenceVersion);
   assert.deepEqual(replay.experienceIds, identity.experienceIds);
@@ -96,6 +123,136 @@ test('Stage 5 Agent eval imports, remembers, replays and resets through restarte
   const retired = await recall('围巾');
   assert.equal(retired.sufficiency, 'insufficient');
   assert.ok(!retired.evidence.some(({ experience }) => experience.id === scoped.experienceIds[0]));
+});
+
+test('Agent E2E create_character, recent recall, VERSION_CONFLICT self-heal, and restarted stdio reset', async (t) => {
+  const root = await withTempDirectory(t);
+  const characterId = 'direct-cat';
+
+  const status = GetRuntimeStatusOutputSchema.parse(await runTool(root, 'get_runtime_status', {}));
+  assert.ok(status.capabilities.includes('create_character'));
+
+  const created = CreateCharacterOutputSchema.parse(await runTool(root, 'create_character', {
+    characterId,
+    name: '团子',
+    description: '守在书架边的三花猫',
+    greeting: '下午好，今天想聊什么？',
+    structuredProfile: { identity: '三花猫', speechStyle: '轻快自然' },
+  }));
+  assert.equal(created.characterId, characterId);
+  assert.equal(created.name, '团子');
+
+  const independent = requireStableQuote(ProposeMemoryOutputSchema.parse(await runTool(root, 'propose_memory', {
+    characterId,
+    requestId: 'agent-indep-1',
+    anchorText: '我叫阿林，平时喝无糖乌龙茶',
+    longTermScope: 'character_independent',
+    proposals: [{
+      ...proposal('record', '我叫阿林，平时喝无糖乌龙茶'),
+      userCardFacts: [{ factKey: 'name', value: '阿林' }],
+      emotions: [{ category: '放松', intensity: 0.7, confidence: 0.85 }],
+    }],
+  })));
+
+  const branchRecord = requireStableQuote(ProposeMemoryOutputSchema.parse(await runTool(root, 'propose_memory', {
+    characterId,
+    requestId: 'agent-record-1',
+    anchorText: '今天把阳台花盆挪进了屋里',
+    longTermScope: 'branch',
+    proposals: [proposal('record', '今天把阳台花盆挪进了屋里')],
+  })));
+
+  const commitment = requireStableQuote(ProposeMemoryOutputSchema.parse(await runTool(root, 'propose_memory', {
+    characterId,
+    requestId: 'agent-commit-1',
+    anchorText: '我答应周末带你去花市挑多肉',
+    longTermScope: 'branch',
+    proposals: [{
+      ...proposal('commitment', '我答应周末带你去花市挑多肉'),
+      emotions: [{ category: '期待', intensity: 0.85, confidence: 0.9 }],
+    }],
+  })));
+
+  const opening = RecallContextOutputSchema.parse(await runTool(root, 'recall_context', {
+    characterId,
+    query: '',
+  }));
+  assert.equal(opening.status, 'verified');
+  assert.equal(opening.sufficiency, 'sufficient_exact');
+  const commitIdx = opening.evidence.findIndex(({ experience }) => experience.id === commitment.experienceIds[0]);
+  const recordIdx = opening.evidence.findIndex(({ experience }) => experience.id === branchRecord.experienceIds[0]);
+  assert.ok(commitIdx >= 0 && recordIdx > commitIdx);
+  assert.ok(opening.evidence[commitIdx].matchedBy.includes('recent'));
+  assert.ok(opening.evidence.some(({ experience }) => experience.id === independent.experienceIds[0]));
+  assert.ok(opening.userCardFacts.some((fact) => fact.factKey === 'name' && fact.value === '阿林'));
+  assert.ok(opening.emotionSummary?.some((bucket) => bucket.subject === 'user' && bucket.category === '期待'));
+  assert.ok(opening.emotionSummary?.some((bucket) => bucket.subject === 'user' && bucket.category === '放松'));
+
+  // Advance evidenceVersion before submitting with the stale version to trigger VERSION_CONFLICT.
+  const concurrent = requireStableQuote(ProposeMemoryOutputSchema.parse(await runTool(root, 'propose_memory', {
+    characterId,
+    requestId: 'agent-concurrent-1',
+    anchorText: '我刚买了一把小园艺剪',
+    longTermScope: 'branch',
+    expectedEvidenceVersion: opening.evidenceVersion,
+    proposals: [proposal('record', '我刚买了一把小园艺剪')],
+  })));
+
+  const conflictErr = requireToolError(await runToolResponse(root, 'propose_memory', {
+    characterId,
+    requestId: 'agent-stale-attempt',
+    anchorText: '我答应周末顺便买袋营养土',
+    longTermScope: 'branch',
+    expectedEvidenceVersion: opening.evidenceVersion,
+    proposals: [proposal('commitment', '我答应周末顺便买袋营养土')],
+  }));
+  assert.equal(conflictErr.code, 'VERSION_CONFLICT');
+  assert.equal(conflictErr.retryable, true);
+  assert.equal(conflictErr.evidenceVersion, concurrent.evidenceVersion);
+
+  // Self-healing loop: refresh via recall_context, then retry with a new requestId and latest version.
+  const refreshed = RecallContextOutputSchema.parse(await runTool(root, 'recall_context', {
+    characterId,
+    query: '',
+  }));
+  assert.equal(refreshed.evidenceVersion, concurrent.evidenceVersion);
+  const healed = requireStableQuote(ProposeMemoryOutputSchema.parse(await runTool(root, 'propose_memory', {
+    characterId,
+    requestId: 'agent-healed-retry',
+    anchorText: '我答应周末顺便买袋营养土',
+    longTermScope: 'branch',
+    expectedEvidenceVersion: refreshed.evidenceVersion,
+    proposals: [proposal('commitment', '我答应周末顺便买袋营养土')],
+  })));
+  assert.ok(healed.evidenceVersion > refreshed.evidenceVersion);
+
+  // Restarted stdio process verifies persisted character and executes branch reset.
+  const persistedChar = GetCharacterOutputSchema.parse(await runTool(root, 'get_character', { characterId }));
+  assert.equal(persistedChar.character.name, '团子');
+
+  const reset = ManageThreadOutputSchema.parse(await runTool(root, 'manage_thread', {
+    characterId,
+    action: 'reset',
+    ...headCas(refreshed.head),
+  }));
+  assert.equal(reset.generation, refreshed.head.generation + 1);
+  assert.ok(reset.invalidatedExperienceIds?.includes(branchRecord.experienceIds[0]));
+  assert.ok(reset.invalidatedExperienceIds?.includes(commitment.experienceIds[0]));
+  assert.ok(reset.invalidatedExperienceIds?.includes(healed.experienceIds[0]));
+  assert.ok(reset.preservedIndependentIds?.includes(independent.experienceIds[0]));
+
+  const afterReset = RecallContextOutputSchema.parse(await runTool(root, 'recall_context', {
+    characterId,
+    query: '',
+  }));
+  assert.equal(afterReset.head.generation, reset.generation);
+  assert.equal(afterReset.sufficiency, 'sufficient_exact');
+  assert.ok(afterReset.evidence.some(({ experience }) => experience.id === independent.experienceIds[0]));
+  assert.ok(!afterReset.evidence.some(({ experience }) => experience.id === commitment.experienceIds[0]));
+  assert.ok(!afterReset.evidence.some(({ experience }) => experience.id === branchRecord.experienceIds[0]));
+  assert.ok(afterReset.userCardFacts.some((fact) => fact.factKey === 'name' && fact.value === '阿林'));
+  assert.ok(!afterReset.emotionSummary?.some((bucket) => bucket.category === '期待'));
+  assert.ok(afterReset.emotionSummary?.some((bucket) => bucket.category === '放松'));
 });
 
 function requireStableQuote<T extends { replay: boolean; experienceIds: string[] }>(result: T): T {

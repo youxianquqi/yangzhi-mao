@@ -6,8 +6,9 @@ import type {
   EdgeClass,
   Experience,
   ExperienceEdge,
-  Proposal,
   ProposalAction,
+  ProposalEmotion,
+  ProposalUserCardFact,
   RelationKind,
   SubjectRole,
   VerifiedProposal,
@@ -34,9 +35,16 @@ const ALLOWED_FIELDS = new Set([
   'reason',
   'topic',
   'subject',
+  'userCardFacts',
+  'emotions',
 ]);
 
 const MAX_PROPOSALS_PER_BATCH = 24;
+const MAX_CARD_FACTS_PER_PROPOSAL = 24;
+const MAX_EMOTIONS_PER_PROPOSAL = 8;
+const MAX_EMOTION_CATEGORY_CHARS = 32;
+const EMOTION_CATEGORY_PATTERN = /^[\p{L}\p{N}_:-]{1,32}$/u;
+const MAX_FACT_KEY_CHARS = 128;
 const MAX_QUOTE_CHARS = 8192;
 const MAX_REASON_CHARS = 512;
 const MAX_TOPIC_CHARS = 72;
@@ -105,6 +113,164 @@ function isValidIdentifier(value: unknown): value is string {
 
 function isBoundedNonEmptyText(value: unknown, maxChars: number): value is string {
   return typeof value === 'string' && value.length <= maxChars && value.trim().length > 0;
+}
+
+function isJsonSerializableValue(value: unknown, depth = 0): boolean {
+  if (depth > 16) return false;
+  if (value === null || typeof value === 'string' || typeof value === 'boolean') return true;
+  if (typeof value === 'number') return Number.isFinite(value);
+  if (Array.isArray(value)) return value.every((item) => isJsonSerializableValue(item, depth + 1));
+  if (isPlainRecord(value)) {
+    return Object.values(value).every((item) => isJsonSerializableValue(item, depth + 1));
+  }
+  return false;
+}
+
+function parseUserCardFacts(
+  rawFacts: unknown,
+  subject: SubjectRole,
+  proposalIndex: number,
+):
+  | { ok: true; facts: ProposalUserCardFact[] | undefined }
+  | { ok: false; rejection: VerifyResult } {
+  if (rawFacts === undefined) {
+    return { ok: true, facts: undefined };
+  }
+  if (!Array.isArray(rawFacts) || rawFacts.length > MAX_CARD_FACTS_PER_PROPOSAL) {
+    return {
+      ok: false,
+      rejection: reject(
+        'INVALID_INPUT',
+        `Proposal userCardFacts must be an array of at most ${MAX_CARD_FACTS_PER_PROPOSAL} entries.`,
+        proposalIndex,
+      ),
+    };
+  }
+  if (subject !== 'user' && rawFacts.length > 0) {
+    return {
+      ok: false,
+      rejection: reject(
+        'OWNERSHIP_MISMATCH',
+        'userCardFacts can only be declared on "user" subject proposals.',
+        proposalIndex,
+      ),
+    };
+  }
+  const facts: ProposalUserCardFact[] = [];
+  for (const entry of rawFacts) {
+    if (!isPlainRecord(entry)) {
+      return {
+        ok: false,
+        rejection: reject('INVALID_INPUT', 'Each userCardFacts entry must be a plain object.', proposalIndex),
+      };
+    }
+    for (const key of Object.keys(entry)) {
+      if (key !== 'factKey' && key !== 'value') {
+        return {
+          ok: false,
+          rejection: reject('INVALID_INPUT', `Unexpected userCardFacts field: ${key}`, proposalIndex),
+        };
+      }
+    }
+    if (typeof entry.factKey !== 'string') {
+      return {
+        ok: false,
+        rejection: reject('INVALID_INPUT', 'userCardFacts factKey must be a non-empty string.', proposalIndex),
+      };
+    }
+    const factKey = entry.factKey.trim();
+    if (factKey.length === 0 || factKey.length > MAX_FACT_KEY_CHARS || Object.hasOwn(Object.prototype, factKey)) {
+      return {
+        ok: false,
+        rejection: reject('INVALID_INPUT', 'userCardFacts factKey is invalid or exceeds length limit.', proposalIndex),
+      };
+    }
+    if (!('value' in entry) || entry.value === undefined || !isJsonSerializableValue(entry.value)) {
+      return {
+        ok: false,
+        rejection: reject('INVALID_INPUT', 'userCardFacts value must be JSON-serializable (use null to clear).', proposalIndex),
+      };
+    }
+    facts.push({ factKey, value: entry.value });
+  }
+  return { ok: true, facts };
+}
+
+function isUnitIntervalNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+function parseProposalEmotions(
+  rawEmotions: unknown,
+  proposalIndex: number,
+):
+  | { ok: true; emotions: ProposalEmotion[] | undefined }
+  | { ok: false; rejection: VerifyResult } {
+  if (rawEmotions === undefined) {
+    return { ok: true, emotions: undefined };
+  }
+  if (!Array.isArray(rawEmotions) || rawEmotions.length > MAX_EMOTIONS_PER_PROPOSAL) {
+    return {
+      ok: false,
+      rejection: reject(
+        'INVALID_INPUT',
+        `Proposal emotions must be an array of at most ${MAX_EMOTIONS_PER_PROPOSAL} entries.`,
+        proposalIndex,
+      ),
+    };
+  }
+  const emotions: ProposalEmotion[] = [];
+  const seenCategories = new Set<string>();
+  for (const entry of rawEmotions) {
+    if (!isPlainRecord(entry)) {
+      return {
+        ok: false,
+        rejection: reject('INVALID_INPUT', 'Each emotions entry must be a plain object.', proposalIndex),
+      };
+    }
+    for (const key of Object.keys(entry)) {
+      if (key !== 'category' && key !== 'intensity' && key !== 'confidence') {
+        return {
+          ok: false,
+          rejection: reject('INVALID_INPUT', `Unexpected emotions field: ${key}`, proposalIndex),
+        };
+      }
+    }
+    if (typeof entry.category !== 'string') {
+      return {
+        ok: false,
+        rejection: reject('INVALID_INPUT', 'emotions category must be a non-empty string.', proposalIndex),
+      };
+    }
+    const category = entry.category.trim();
+    if (
+      category.length === 0 ||
+      category.length > MAX_EMOTION_CATEGORY_CHARS ||
+      !EMOTION_CATEGORY_PATTERN.test(category) ||
+      Object.hasOwn(Object.prototype, category)
+    ) {
+      return {
+        ok: false,
+        rejection: reject('INVALID_INPUT', 'emotions category must be a valid short label.', proposalIndex),
+      };
+    }
+    const normalizedKey = category.normalize('NFKC').toLowerCase();
+    if (seenCategories.has(normalizedKey)) {
+      return {
+        ok: false,
+        rejection: reject('INVALID_INPUT', `Duplicate emotions category "${category}" in proposal.`, proposalIndex),
+      };
+    }
+    seenCategories.add(normalizedKey);
+    if (!isUnitIntervalNumber(entry.intensity) || !isUnitIntervalNumber(entry.confidence)) {
+      return {
+        ok: false,
+        rejection: reject('INVALID_INPUT', 'emotions intensity and confidence must be finite numbers in [0, 1].', proposalIndex),
+      };
+    }
+    emotions.push({ category, intensity: entry.intensity, confidence: entry.confidence });
+  }
+  return { ok: true, emotions };
 }
 
 /**
@@ -455,13 +621,10 @@ export function verifyProposals(
   context: VerifyContext,
   state?: VerifyState,
 ): VerifyResult {
-  if (!context || !isPlainRecord(context)) {
-    return reject('INVALID_INPUT', 'VerifyContext must be an object.');
-  }
   if (!isValidIdentifier(context.branchId)) {
     return reject('SCOPE_VIOLATION', 'Invalid branchId in proposal context.');
   }
-  if (typeof context.source !== 'string' || !SOURCE_PATTERN.test(context.source)) {
+  if (!SOURCE_PATTERN.test(context.source)) {
     return reject('SCOPE_VIOLATION', 'Invalid source actor in proposal context.');
   }
   if (context.subject !== 'user' && context.subject !== 'cat') {
@@ -473,7 +636,7 @@ export function verifyProposals(
       'External MCP proposals cannot act on behalf of the "cat" subject.',
     );
   }
-  if (typeof context.anchorText !== 'string' || context.anchorText.trim().length === 0) {
+  if (context.anchorText.trim().length === 0) {
     return reject('INVALID_INPUT', 'anchorText must be a non-empty string.');
   }
   if (context.anchor) {
@@ -493,7 +656,7 @@ export function verifyProposals(
   if (context.viewpoint !== undefined && !isStoryTurn(context.viewpoint)) {
     return reject('INVALID_INPUT', 'viewpoint must be a non-negative safe integer.');
   }
-  if (context.additionalEdges !== undefined && (!state || !Array.isArray(context.additionalEdges))) {
+  if (context.additionalEdges !== undefined && !state) {
     return reject('INVALID_INPUT', 'additionalEdges require a verified ledger state.');
   }
   if (
@@ -636,6 +799,16 @@ export function verifyProposals(
       }
     }
 
+    const parsedFacts = parseUserCardFacts(raw.userCardFacts, proposalSubject, i);
+    if (!parsedFacts.ok) {
+      return parsedFacts.rejection;
+    }
+
+    const parsedEmotions = parseProposalEmotions(raw.emotions, i);
+    if (!parsedEmotions.ok) {
+      return parsedEmotions.rejection;
+    }
+
     const dedupeKey = `${typedAction}\0${targetId ?? ''}\0${evidenceQuote}`;
     if (batchKeys.has(dedupeKey)) {
       return reject('TARGET_CONFLICT', 'Duplicate proposal entry in the same batch.', i);
@@ -649,6 +822,8 @@ export function verifyProposals(
       reason,
       topic,
       subject: proposalSubject,
+      ...(parsedFacts.facts !== undefined ? { userCardFacts: parsedFacts.facts } : {}),
+      ...(parsedEmotions.emotions !== undefined ? { emotions: parsedEmotions.emotions } : {}),
     });
   }
 
@@ -689,10 +864,9 @@ export function verifyProposals(
 
     const edgeKeys = new Set<string>();
     for (const extra of context.additionalEdges ?? []) {
-      if (!isPlainRecord(extra) || !isValidIdentifier(extra.toExpId) ||
+      if (!isValidIdentifier(extra.toExpId) ||
           (extra.edgeClass !== 'hard_proof' && extra.edgeClass !== 'soft_link') ||
-          typeof extra.relationKind !== 'string' ||
-          !VALID_EDGE_RELATIONS[extra.edgeClass].has(extra.relationKind as RelationKind) ||
+          !VALID_EDGE_RELATIONS[extra.edgeClass].has(extra.relationKind) ||
           (extra.witnessGroup !== undefined && !isStoryTurn(extra.witnessGroup)) ||
           (extra.edgeClass === 'soft_link' && (extra.witnessGroup ?? 0) !== 0)) {
         return reject('INVALID_INPUT', 'additionalEdges contain an invalid witness or relation.');
