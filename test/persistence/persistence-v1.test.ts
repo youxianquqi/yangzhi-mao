@@ -183,7 +183,7 @@ test('B1 dead owner and recovery guard admit exactly one contender', async (t) =
   await locks.withFence({ threads: [threadId] }, async () => {});
 });
 
-test('SQLite ledger initializes all 16 tables + 15 indexes and handles close/init races cleanly', async (t) => {
+test('SQLite ledger initializes all 19 tables + 16 indexes and handles close/init races cleanly', async (t) => {
   const dir = await createTempDataDir('write-v1-sqlite-');
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -198,7 +198,7 @@ test('SQLite ledger initializes all 16 tables + 15 indexes and handles close/ini
       .all()
       .map((r) => String(r.name)),
   );
-  // 16 tables (note FTS5 also creates shadow tables; verify every specified table exists)
+  // FTS5 also creates shadow tables; verify every specified table exists.
   const expectedTables = [
     'store_meta',
     'commits',
@@ -216,6 +216,9 @@ test('SQLite ledger initializes all 16 tables + 15 indexes and handles close/ini
     'chat_search_fts',
     'search_bigrams',
     'index_sync_watermark',
+    'user_memory_config',
+    'memory_items',
+    'memory_item_experiences',
   ];
   for (const name of expectedTables) {
     assert.ok(tables.has(name), `Missing table ${name}`);
@@ -227,7 +230,7 @@ test('SQLite ledger initializes all 16 tables + 15 indexes and handles close/ini
       .all()
       .map((r) => String(r.name)),
   );
-  assert.equal(indexes.size, 15);
+  assert.equal(indexes.size, 16);
   assert.equal(db.prepare('PRAGMA journal_mode').get()?.journal_mode, 'wal');
   assert.equal(Number(db.prepare('PRAGMA foreign_keys').get()?.foreign_keys), 1);
   assert.equal(Number(db.prepare('PRAGMA user_version').get()?.user_version), 1);
@@ -656,7 +659,7 @@ test('ConsistencyCoordinator.readBoth aligns H0/v/H1, reconciles hard_proof casc
   assert.equal(read1.status, 'verified');
   assert.deepEqual(read1.value, ['exp-derived', 'exp-mcp-indep', 'exp-root']);
 
-  // Now truncate turn in JSON without calling reconcile yet -> next readBoth detects lag and reconciles!
+  // Truncate the host turn, then explicitly reconcile the ledger before reading raw evidence.
   await facade.chat.publishMutation({
     kind: 'truncate',
     characterId: char.id,
@@ -666,6 +669,12 @@ test('ConsistencyCoordinator.readBoth aligns H0/v/H1, reconciles hard_proof casc
     expectedRevisionSeq: turn.head.revisionSeq,
     expectedRevisionToken: turn.head.revisionToken,
   });
+  const staleEvidence = await facade.coordinator.readBoth(
+    { characterId: char.id, threadId: char.id, partitionId: 'default', subject: 'cat' },
+    () => assert.fail('Unreconciled raw evidence must not be exposed.'),
+  );
+  assert.equal(staleEvidence.status, 'degraded');
+  await facade.coordinator.reconcileBranch(branchId);
 
   const read2 = await facade.coordinator.readBoth(
     { characterId: char.id, threadId: char.id, partitionId: 'default', subject: 'cat' },

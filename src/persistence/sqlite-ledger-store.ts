@@ -22,6 +22,7 @@ import {
 
 const SCHEMA_VERSION = 1;
 const SCHEMA_SQL = readFileSync(new URL('./schema-v1.sql', import.meta.url), 'utf8');
+const CORE_EXTENSION = SCHEMA_SQL.slice(SCHEMA_SQL.indexOf('-- Core memory extension'));
 
 type LifecycleState = 'idle' | 'initializing' | 'open' | 'closing' | 'closed';
 
@@ -80,7 +81,56 @@ function initializeFreshSchema(txDb: DatabaseSync, storeInstanceId: string): voi
   insertMeta.run('store_instance_id', storeInstanceId);
   insertMeta.run('schema_version', String(SCHEMA_VERSION));
   insertMeta.run('created_at', new Date().toISOString());
+  insertMeta.run('core_memory_schema', '1');
   txDb.exec(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+}
+
+function migrateCoreMemory(db: DatabaseSync): void {
+  const installed = "SELECT 1 FROM store_meta WHERE key = 'core_memory_schema'";
+  if (db.prepare(installed).get()) return;
+  executeSyncTransaction(db, 'BEGIN IMMEDIATE', (txDb) => {
+    if (txDb.prepare(installed).get()) return;
+    txDb.exec(CORE_EXTENSION);
+    // Use only typed ledger structure when importing older experiences. Semantic
+    // importance and coverage can be supplied by later evidence-backed proposals.
+    txDb.exec(`
+      WITH roots AS (
+        SELECT e.id, e.created_version, e.event_type,
+          e.invalidated = 0 AND b.hidden = 0 AS eligible,
+          e.event_type = 'commitment' AND NOT EXISTS (
+            SELECT 1 FROM experience_edges edge JOIN experiences src ON src.id = edge.from_exp_id
+            WHERE edge.to_exp_id = e.id AND edge.edge_class = 'effect'
+              AND src.invalidated = 0 AND src.branch_id = e.branch_id
+          ) AS protected
+        FROM experiences e JOIN branches b ON b.branch_id = e.branch_id
+        WHERE (e.event_type IN ('fact', 'commitment', 'cancel', 'fulfill', 'correction', 'supersession')
+          OR EXISTS (SELECT 1 FROM experience_edges WHERE to_exp_id = e.id AND edge_class = 'effect'))
+          AND NOT EXISTS (SELECT 1 FROM experience_edges WHERE from_exp_id = e.id AND edge_class = 'effect')
+      ), ranked AS (
+        SELECT *, row_number() OVER (ORDER BY eligible DESC, protected DESC, created_version DESC, id) AS rank
+        FROM roots
+      )
+      INSERT INTO memory_items (memory_id, user_id, root_exp_id, core_status, importance_tier, updated_version)
+      SELECT 'mem:' || id, 'local', id,
+        CASE WHEN eligible = 0 OR rank > (SELECT capacity_k FROM user_memory_config WHERE user_id = 'local')
+             THEN 'archived_history' WHEN protected THEN 'protected_core' ELSE 'core' END,
+        CASE WHEN event_type = 'commitment' THEN 'commitment' ELSE 'normal' END, created_version
+      FROM ranked;
+
+      WITH RECURSIVE versions(exp_id, memory_id) AS (
+        SELECT root_exp_id, memory_id FROM memory_items
+        UNION
+        SELECT edge.from_exp_id, versions.memory_id FROM versions
+        JOIN experience_edges edge ON edge.to_exp_id = versions.exp_id AND edge.edge_class = 'effect'
+      )
+      INSERT INTO memory_item_experiences (exp_id, memory_id)
+      SELECT exp_id, coalesce(
+        (SELECT memory_id FROM memory_items WHERE root_exp_id = versions.exp_id), min(memory_id)
+      ) FROM versions GROUP BY exp_id;
+
+      INSERT INTO store_meta (key, value) VALUES ('core_memory_schema', '1');
+    `);
+  });
 }
 
 function initializeDatabaseConnection(
@@ -121,6 +171,7 @@ function initializeDatabaseConnection(
       }
     }
 
+    migrateCoreMemory(conn);
     return conn;
   } catch (error) {
     safeClose(conn);

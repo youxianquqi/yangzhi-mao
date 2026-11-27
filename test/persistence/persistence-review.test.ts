@@ -76,7 +76,7 @@ test('B3 close prevents a suspended rebind from opening a database', async (t) =
   }
 });
 
-test('B4 missing branch sync triggers reconciliation on the first read', async (t) => {
+test('B4 missing branch sync fails closed on read and an explicit repair restores consistency', async (t) => {
   const { facade, core, scope, branchId } = await openFixture(t, { maxReadRetries: 0 });
   const quote = '我喜欢茉莉';
   const turn = await facade.chat.publishTurn({
@@ -91,6 +91,13 @@ test('B4 missing branch sync triggers reconciliation on the first read', async (
   const newer = await facade.chat.publishMutation({
     ...scope, ...headCas(turn.head), kind: 'truncate', fromOrdinal: 0,
   });
+  const beforeRead = await facade.memory.readEvidenceVersion();
+  const stale = await facade.coordinator.readBoth({ ...scope, subject: 'user' }, () => {
+    assert.fail('Raw ledger evaluation must wait for the retired evidence to be reconciled.');
+  });
+  assert.equal(stale.status, 'degraded');
+  assert.equal(await facade.memory.readEvidenceVersion(), beforeRead);
+  await facade.coordinator.reconcileBranch(branchId);
   const read = await facade.coordinator.readBoth({ ...scope, subject: 'user' }, ({ snapshot, branchSync }) => ({
     live: snapshot.db.prepare('SELECT id FROM experiences WHERE id = ? AND invalidated = 0').get(accepted.anchorId),
     revision: branchSync?.syncedRevisionToken,

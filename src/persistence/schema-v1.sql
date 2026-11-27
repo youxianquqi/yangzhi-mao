@@ -16,7 +16,7 @@ CREATE TABLE commits (
 ) STRICT;
 
 -- ============================================================
--- 2. 分支谱系与双入口同步/授权状态（支撑 K02 read_both + K03 C_b/I_b/ρ_b）
+-- 2. 分支谱系、对账与授权状态（支撑 K02 read_both + K03 C_b/I_b/ρ_b）
 -- ============================================================
 CREATE TABLE branches (
   branch_id         TEXT PRIMARY KEY,      -- canonical: <characterId>:<partitionId>:<threadId>
@@ -37,7 +37,7 @@ CREATE TABLE branch_sync (
   synced_revision_seq    INTEGER NOT NULL DEFAULT 0,   -- ρ_b.r：已核对的宿主修订序号
   synced_revision_token  TEXT,                         -- ρ_b.token：防 ABA 令牌
   last_auth_epoch        INTEGER NOT NULL DEFAULT 0,   -- γ：已核对的授权世代
-  processed_cursor_json  TEXT NOT NULL DEFAULT '{}',   -- I_b：已处理/跳过的授权区间摘要
+  processed_cursor_json  TEXT NOT NULL DEFAULT '{}',   -- 本地分区对账摘要
   updated_version        INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 
@@ -58,7 +58,7 @@ CREATE TABLE experiences (
   topic               TEXT,                -- 可选主题标签（须为原文子串）
   target_status       TEXT CHECK (target_status IN ('active', 'cancelled', 'fulfilled') OR target_status IS NULL),
 
-  -- 宿主聊天内容锚点（仅 desktop_chat 或依赖桌面消息的条目填充，对应 K01）
+  -- 已有 JSON 聊天内容锚点，保留旧库来源类型以兼容历史数据
   host_generation     INTEGER,
   host_mid            TEXT,                -- 绑定 Chat JSON 的稳定 mid
   host_position       INTEGER,             -- 展示/排序辅助序号，不作为唯一身份
@@ -240,3 +240,63 @@ CREATE TABLE index_sync_watermark (
   status                  TEXT NOT NULL DEFAULT 'clean' CHECK (status IN ('clean', 'stale', 'rebuilding')),
   updated_at              TEXT NOT NULL
 ) STRICT;
+
+-- Core memory extension (additive schema v1 migration)
+CREATE TABLE IF NOT EXISTS user_memory_config (
+  user_id TEXT PRIMARY KEY CHECK (user_id = 'local'),
+  capacity_k INTEGER NOT NULL DEFAULT 100 CHECK (capacity_k >= 1),
+  updated_version INTEGER REFERENCES commits(evidence_version)
+) STRICT;
+
+INSERT OR IGNORE INTO user_memory_config (user_id) VALUES ('local');
+
+CREATE TABLE IF NOT EXISTS memory_items (
+  memory_id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES user_memory_config(user_id),
+  root_exp_id TEXT NOT NULL UNIQUE REFERENCES experiences(id),
+  core_status TEXT NOT NULL CHECK (core_status IN ('candidate', 'core', 'protected_core', 'archived_history')),
+  suppress_in_snapshot INTEGER NOT NULL DEFAULT 0 CHECK (suppress_in_snapshot IN (0, 1)),
+  importance_tier TEXT NOT NULL CHECK (importance_tier IN ('pinned', 'boundary', 'relationship_turn', 'commitment', 'normal')),
+  pinned INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+  snapshot_priority INTEGER NOT NULL DEFAULT 0 CHECK (snapshot_priority BETWEEN 0 AND 100),
+  coverage_key TEXT,
+  coverage_level INTEGER NOT NULL DEFAULT 2 CHECK (coverage_level BETWEEN 0 AND 2),
+  updated_version INTEGER NOT NULL REFERENCES commits(evidence_version)
+) STRICT;
+
+CREATE INDEX IF NOT EXISTS idx_memory_core ON memory_items(user_id, core_status);
+
+CREATE TABLE IF NOT EXISTS memory_item_experiences (
+  exp_id TEXT PRIMARY KEY REFERENCES experiences(id),
+  memory_id TEXT NOT NULL REFERENCES memory_items(memory_id),
+  correction_kind TEXT CHECK (correction_kind IN ('never_agreed', 'fact')),
+  UNIQUE (memory_id, exp_id)
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS memory_capacity_insert
+BEFORE INSERT ON memory_items
+WHEN NEW.core_status IN ('core', 'protected_core')
+ AND (SELECT count(*) FROM memory_items WHERE user_id = NEW.user_id
+      AND core_status IN ('core', 'protected_core')) >=
+     (SELECT capacity_k FROM user_memory_config WHERE user_id = NEW.user_id)
+BEGIN
+  SELECT RAISE(ABORT, 'Core memory capacity exceeded');
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_capacity_update
+BEFORE UPDATE OF core_status ON memory_items
+WHEN NEW.core_status IN ('core', 'protected_core') AND OLD.core_status NOT IN ('core', 'protected_core')
+ AND (SELECT count(*) FROM memory_items WHERE user_id = NEW.user_id
+      AND core_status IN ('core', 'protected_core')) >=
+     (SELECT capacity_k FROM user_memory_config WHERE user_id = NEW.user_id)
+BEGIN
+  SELECT RAISE(ABORT, 'Core memory capacity exceeded');
+END;
+
+CREATE TRIGGER IF NOT EXISTS memory_capacity_config
+BEFORE UPDATE OF capacity_k ON user_memory_config
+WHEN NEW.capacity_k < (SELECT count(*) FROM memory_items WHERE user_id = NEW.user_id
+                       AND core_status IN ('core', 'protected_core'))
+BEGIN
+  SELECT RAISE(ABORT, 'Core memory capacity exceeded');
+END;

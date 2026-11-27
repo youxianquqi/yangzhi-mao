@@ -64,7 +64,26 @@ export interface ExperienceEdge {
   createdVersion: number;
 }
 
-export type ProposalAction = 'record' | 'commitment' | 'cancel' | 'fulfill' | 'correct' | 'link';
+export type ProposalAction =
+  | 'record' | 'commitment' | 'revise_commitment' | 'cancel' | 'fulfill' | 'correct' | 'link' | 'govern';
+
+export const IMPORTANCE_TIERS = ['pinned', 'boundary', 'relationship_turn', 'commitment', 'normal'] as const;
+export type ImportanceTier = (typeof IMPORTANCE_TIERS)[number];
+export const CORE_STATUSES = ['candidate', 'core', 'protected_core', 'archived_history'] as const;
+export type CoreStatus = (typeof CORE_STATUSES)[number];
+export const CORRECTION_KINDS = ['never_agreed', 'fact'] as const;
+export type CorrectionKind = (typeof CORRECTION_KINDS)[number];
+
+export interface MemoryProposalPolicy {
+  importanceTier?: ImportanceTier;
+  snapshotPriority?: number;
+  coverageKey?: string;
+  coverageLevel?: number;
+  pin?: boolean;
+  suppressInSnapshot?: boolean;
+  removeFromCore?: boolean;
+  requestCore?: boolean;
+}
 
 export interface ProposalUserCardFact {
   factKey: string;
@@ -87,6 +106,8 @@ export interface Proposal {
   subject?: SubjectRole;
   userCardFacts?: readonly ProposalUserCardFact[];
   emotions?: readonly ProposalEmotion[];
+  memory?: MemoryProposalPolicy;
+  correctionKind?: CorrectionKind;
 }
 
 export interface VerifiedProposal {
@@ -98,6 +119,8 @@ export interface VerifiedProposal {
   subject: SubjectRole;
   userCardFacts?: readonly ProposalUserCardFact[];
   emotions?: readonly ProposalEmotion[];
+  memory?: MemoryProposalPolicy;
+  correctionKind?: CorrectionKind;
 }
 
 export type VerifyRejectionCode =
@@ -156,6 +179,7 @@ export interface VerifyContext {
   expectedEvidenceVersion?: number;
   viewpoint?: number;
   additionalEdges?: readonly AdditionalWitnessEdge[];
+  allowEmpty?: boolean;
 }
 
 export interface BranchLineageLimit {
@@ -205,10 +229,14 @@ export interface RecallEvidenceItem {
   matchedBy: RecallMatchOrigin[];
   score: number;
   estimatedTokens: number;
+  memoryId?: string;
+  coreStatus?: CoreStatus;
+  correctionKind?: CorrectionKind;
 }
 
 export interface RecallChatHit {
   mid: string;
+  branchId: string;
   generation: number;
   ordinal: number;
   role: 'user' | 'assistant';
@@ -269,6 +297,7 @@ export interface RecallResult {
   userCardFacts: RecallUserCardFact[];
   emotionSummary?: RecallEmotionBucket[];
   effectiveStates: Record<string, EffectiveExperienceState>;
+  renderedContext: string;
   totalEstimatedTokens: number;
   tokenBudget: number;
 }
@@ -294,6 +323,7 @@ export interface ProposeInput {
   subject: SubjectRole;
   anchorText: string;
   proposals: readonly Proposal[] | unknown;
+  capacityK?: number;
   expectedEvidenceVersion?: number;
   anchorId?: string;
   originKind?: OriginKind;
@@ -313,6 +343,18 @@ export interface ProposeInput {
   skipFence?: boolean;
 }
 
+export interface AffectedMemorySummary {
+  experienceId: string;
+  effectiveStatus: EffectiveStatus;
+  latestVersionExpId: string;
+  explanation: string;
+  memoryId?: string;
+  coreStatus?: CoreStatus;
+  correctionKind?: CorrectionKind;
+  capacityStatus?: 'full_all_protected';
+  replacedMemoryId?: string;
+}
+
 export type ProposeResult =
   | {
       accepted: true;
@@ -324,6 +366,9 @@ export type ProposeResult =
       experiences: Experience[];
       edges: ExperienceEdge[];
       projectedFactKeys: string[];
+      affectedSummary: AffectedMemorySummary[];
+      capacityK?: number;
+      capacityStatus?: 'full_all_protected';
     }
   | {
       accepted: false;

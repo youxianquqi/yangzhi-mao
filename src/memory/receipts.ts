@@ -3,6 +3,9 @@ import { sha256Hex } from '../persistence/atomic-json.ts';
 import { parseBranchId } from '../persistence/facade.ts';
 import { persistenceError, type HostHead } from '../persistence/types.ts';
 import type {
+  AffectedMemorySummary,
+  CorrectionKind,
+  EffectiveStatus,
   BranchRecord,
   EdgeClass,
   Experience,
@@ -18,6 +21,32 @@ import type {
   TargetStatus,
 } from './types.ts';
 import { isStoryTurn } from './verify.ts';
+
+export function summarizeAffectedExperience(
+  experienceId: string,
+  effectiveStatus: EffectiveStatus,
+  latestVersionExpId: string,
+  quote: string,
+  correctionKind?: CorrectionKind,
+): AffectedMemorySummary {
+  const prefix: Record<EffectiveStatus, string> = {
+    active: '已记录',
+    cancelled: '约定已取消',
+    fulfilled: '约定已兑现',
+    corrected: '旧理解已更正',
+    superseded: '旧版本已替换',
+    conflict: '记录有冲突',
+    unknown: '目前缺少完整证据',
+  };
+  const label = correctionKind === 'never_agreed' ? '旧理解已更正，用户当时未答应' : prefix[effectiveStatus];
+  return {
+    experienceId,
+    effectiveStatus,
+    latestVersionExpId,
+    explanation: quote ? `${label}：${quote}` : label,
+    ...(correctionKind === undefined ? {} : { correctionKind }),
+  };
+}
 
 export class TxAbortOutcome extends Error {
   readonly outcome: unknown;
@@ -176,6 +205,7 @@ export function hashProposalRequest(branchId: string, input: ProposeInput): stri
     subject: input.subject,
     anchorText: input.anchorText,
     proposals: input.proposals,
+    capacityK: input.capacityK,
     expectedEvidenceVersion: input.expectedEvidenceVersion,
     anchorId: input.anchorId,
     originKind: input.originKind,
@@ -241,6 +271,17 @@ export function assertPreconditionsAndCheckReceipt(
     >;
     throw new TxAbortOutcome({
       ...stored,
+      affectedSummary: stored.affectedSummary ?? stored.experienceIds.map((id) => {
+        const exp = stored.experiences.find((item) => item.id === id);
+        const target = stored.edges.find((edge) => edge.fromExpId === id && edge.edgeClass === 'effect');
+        const status = exp?.eventType === 'correction' ? 'corrected' : exp?.targetStatus ?? (exp ? 'active' : 'unknown');
+        const experienceId = target?.toExpId ?? id;
+        const item = db.prepare('SELECT memory_id FROM memory_item_experiences WHERE exp_id = ?').get(experienceId);
+        return {
+          ...summarizeAffectedExperience(experienceId, status, id, exp?.quote ?? ''),
+          ...(item ? { memoryId: String(item.memory_id) } : {}),
+        };
+      }),
       replay: true,
     } satisfies ProposeResult);
   }

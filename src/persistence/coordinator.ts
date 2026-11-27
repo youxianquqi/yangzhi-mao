@@ -98,6 +98,31 @@ function isWatermarkBehindHead(
   );
 }
 
+function hasVerifiedIndex(
+  watermark: ReturnType<typeof readWatermarkFromDb>,
+  head: HostHead,
+): boolean {
+  // A brand-new empty partition has no search documents or watermark yet.
+  return (watermark === null && head.generation === 1 && head.revisionSeq === 1) ||
+    !isWatermarkBehindHead(watermark, head);
+}
+
+function hasRetiredEvidence(
+  db: DatabaseSync,
+  branchId: string,
+  head: HostHead,
+  branchSync: BranchSyncRecord | null,
+): boolean {
+  return Boolean(db.prepare(`
+    SELECT 1 FROM experiences e
+    LEFT JOIN chat_message_index m ON m.branch_id = e.branch_id AND m.generation = ? AND m.mid = e.host_mid
+    WHERE e.branch_id = ? AND e.invalidated = 0 AND (
+      (e.host_mid IS NOT NULL AND (e.host_generation IS NOT ? OR m.mid IS NULL)) OR
+      (e.host_mid IS NULL AND e.long_term_scope = 'branch' AND coalesce(e.host_generation, ?) < ?)
+    ) LIMIT 1
+  `).get(head.generation, branchId, head.generation, branchSync?.syncedGeneration ?? 1, head.generation));
+}
+
 export function createConsistencyCoordinator(
   chatStore: JsonChatStore,
   ledgerStore: SqliteLedgerStore,
@@ -139,7 +164,7 @@ export function createConsistencyCoordinator(
 
       const prevRow = db
         .prepare(
-          'SELECT synced_generation, synced_revision_seq, synced_revision_token, last_auth_epoch, processed_cursor_json, updated_version ' +
+          'SELECT synced_generation, synced_revision_seq, synced_revision_token, last_auth_epoch ' +
             'FROM branch_sync WHERE branch_id = ?',
         )
         .get(branchId);
@@ -204,36 +229,7 @@ export function createConsistencyCoordinator(
         commitVersion ??
         Number(db.prepare('SELECT COALESCE(MAX(evidence_version), 0) AS v FROM commits').get()?.v ?? 0);
 
-      let preservedDigest: Record<string, unknown> = {};
-      if (prevRow?.processed_cursor_json) {
-        try {
-          const prevCursor = JSON.parse(String(prevRow.processed_cursor_json)) as Record<string, unknown>;
-          if (
-            prevCursor &&
-            typeof prevCursor === 'object' &&
-            prevCursor.digestGeneration === head.generation &&
-            typeof prevCursor.digestLastOrdinal === 'number' &&
-            Number.isInteger(prevCursor.digestLastOrdinal) &&
-            prevCursor.digestLastOrdinal >= 0 &&
-            typeof prevCursor.digestLastMid === 'string' &&
-            activeMidSet.has(prevCursor.digestLastMid)
-          ) {
-            preservedDigest = {
-              digestGeneration: prevCursor.digestGeneration,
-              digestLastOrdinal: prevCursor.digestLastOrdinal,
-              digestLastMid: prevCursor.digestLastMid,
-              ...(typeof prevCursor.digestUpdatedAt === 'string'
-                ? { digestUpdatedAt: prevCursor.digestUpdatedAt }
-                : {}),
-            };
-          }
-        } catch {
-          // Ignore malformed legacy cursor JSON and overwrite cleanly.
-        }
-      }
-
       const cursorSummary = JSON.stringify({
-        ...preservedDigest,
         authEpoch: head.authEpoch,
         skippedUncollected: hasUncollectedMessages,
         reconciledAt: now,
@@ -346,15 +342,11 @@ export function createConsistencyCoordinator(
         return degrade(current.authEpoch !== expectedAuthEpoch ? 'auth_revoked' : 'store_instance_mismatch', current, attempt);
       }
       const probe = ledgerStore.openReadSnapshot(branchId);
-      let needIndexSync: boolean;
-      let needReconcile: boolean;
       let ancestors: AncestorLink[] | null;
       try {
         if (probe.storeInstanceId !== h0.storeInstanceId) {
           return degrade('store_instance_mismatch', h0, attempt);
         }
-        needIndexSync = isWatermarkBehindHead(probe.readWatermark(), h0);
-        needReconcile = isBranchSyncBehindHead(probe.db, branchId, h0);
         ancestors = readAncestors(probe.db, branchId);
       } finally {
         probe.close();
@@ -368,34 +360,6 @@ export function createConsistencyCoordinator(
       }
       if (ancestorHeads.some((head) => head.storeInstanceId !== h0.storeInstanceId)) {
         return degrade('store_instance_mismatch', await readHead(), attempt);
-      }
-
-      try {
-        for (const [i, ancestor] of ancestors.entries()) {
-          const ancestorId = ancestor.branchId;
-          const ancestorHead = ancestorHeads[i];
-          const ancestorProbe = ledgerStore.openReadSnapshot(ancestorId);
-          let reconcileAncestor: boolean;
-          let indexAncestor: boolean;
-          try {
-            reconcileAncestor = isBranchSyncBehindHead(ancestorProbe.db, ancestorId, ancestorHead);
-            indexAncestor = isWatermarkBehindHead(ancestorProbe.readWatermark(), ancestorHead);
-          } finally {
-            ancestorProbe.close();
-          }
-          if (reconcileAncestor) await reconcileBranch(ancestorId);
-          else if (indexAncestor) await indexSync.ensureBranchIndexed(ancestorId, ancestorHead);
-        }
-
-        // Ordinary repair at H0 does not consume a concurrency retry.
-        if (needReconcile) await reconcileBranch(branchId);
-        else if (needIndexSync) await indexSync.ensureBranchIndexed(branchId, h0);
-      } catch (cause) {
-        if (!(cause instanceof PersistenceError) || cause.code !== 'CHARACTER_BUSY') throw cause;
-        lastHead = await readHead();
-        if (lastHead.authEpoch !== expectedAuthEpoch) return degrade('auth_revoked', lastHead, attempt);
-        exhaustedReason = 'head_unstable';
-        continue;
       }
 
       const activeWindow = await chatStore.readActiveWindow(
@@ -418,12 +382,18 @@ export function createConsistencyCoordinator(
         }
         const branchSync = snapshot.readBranchSync();
         const indexWatermark = snapshot.readWatermark();
+        const ready = (
+          id: string,
+          head: HostHead,
+          watermark: typeof indexWatermark,
+          sync = readBranchSyncFromDb(snapshot.db, id),
+        ) => hasVerifiedIndex(watermark, head) && (scope.projectionOnly ||
+          !isBranchSyncBehindHead(snapshot.db, id, head, sync) ||
+          !hasRetiredEvidence(snapshot.db, id, head, sync));
         const lineageCurrent = sameAncestors(ancestors, readAncestors(snapshot.db, branchId)) &&
           ancestors.every(({ branchId: ancestorId }, i) =>
-            !isBranchSyncBehindHead(snapshot.db, ancestorId, ancestorHeads[i]) &&
-            !isWatermarkBehindHead(readWatermarkFromDb(snapshot.db, ancestorId), ancestorHeads[i]));
-        if (lineageCurrent && !isBranchSyncBehindHead(snapshot.db, branchId, h0, branchSync) &&
-            !isWatermarkBehindHead(indexWatermark, h0)) {
+            ready(ancestorId, ancestorHeads[i], readWatermarkFromDb(snapshot.db, ancestorId)));
+        if (lineageCurrent && ready(branchId, h0, indexWatermark, branchSync)) {
           evaluated = {
             version: snapshot.evidenceVersion,
             value: evaluate({

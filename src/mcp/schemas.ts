@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { CORE_STATUSES, CORRECTION_KINDS, IMPORTANCE_TIERS } from '../memory/types.ts';
 
 const WINDOWS_DEVICE_NAME = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
 
@@ -137,7 +138,7 @@ export const RecallContextInputSchema = z
       .max(2000)
       .optional()
       .default('')
-      .describe('Search keywords for FTS/bigram/substring recall; empty string returns opening/recent active memories.'),
+      .describe('Empty for an opening/daily core snapshot. Supply keywords for explicit FTS/bigram/substring history search, including archived items.'),
     viewpoint: z
       .number()
       .int()
@@ -150,7 +151,7 @@ export const RecallContextInputSchema = z
       .min(128)
       .max(32768)
       .optional()
-      .describe('Optional recall assembly token budget (128-32768, default 2048).'),
+      .describe('Optional recall assembly token budget (128-32768, default 8192 for empty query or 2048 for history search).'),
     recentMessageLimit: z
       .number()
       .int()
@@ -164,7 +165,7 @@ export const RecallContextInputSchema = z
       .min(1)
       .max(200)
       .optional()
-      .describe('Max evidence nodes to select into closure output (1-200, default 48).'),
+      .describe('Max evidence nodes in closure output (1-200, default 100 for empty query or 48 for history search).'),
     roleCoreChars: z
       .number()
       .int()
@@ -287,11 +288,15 @@ export const RecallContextOutputSchema = z.object({
       matchedBy: z.array(z.enum(['fts', 'bigram', 'substring', 'state_edge', 'recent'])),
       score: z.number(),
       estimatedTokens: z.number().int(),
+      memoryId: z.string().optional(),
+      coreStatus: z.enum(CORE_STATUSES).optional(),
+      correctionKind: z.enum(CORRECTION_KINDS).optional(),
     }),
   ),
   chatHits: z.array(
     z.object({
       mid: z.string(),
+      branchId: z.string(),
       generation: z.number().int(),
       ordinal: z.number().int(),
       role: z.enum(['user', 'assistant']),
@@ -321,6 +326,7 @@ export const RecallContextOutputSchema = z.object({
     )
     .optional(),
   effectiveStates: z.record(z.string(), EffectiveStateOutputSchema),
+  renderedContext: z.string(),
   totalEstimatedTokens: z.number().int(),
   tokenBudget: z.number().int(),
 });
@@ -404,9 +410,9 @@ export const EmotionInputSchema = z
 export const ProposalItemInputSchema = z
   .object({
     action: z
-      .enum(['record', 'commitment', 'cancel', 'fulfill', 'correct', 'link'])
+      .enum(['record', 'commitment', 'revise_commitment', 'cancel', 'fulfill', 'correct', 'link', 'govern'])
       .describe(
-        'Proposal action: "record" (fact/preference/boundary, targetId=null), "commitment" (explicit promise, targetId=null), "fulfill"/"cancel" (active commitment targetId), "correct" (active experience targetId), or "link" (visible targetId).',
+        'Use record/commitment for a new item, revise_commitment/cancel/fulfill for an active promise, correct for a wrong interpretation, and govern for explicit memory policy changes on a visible item.',
       ),
     targetId: z
       .string()
@@ -430,6 +436,18 @@ export const ProposalItemInputSchema = z
       .optional()
       .describe('Optional short topic tag (max 72 chars); when provided, must be a contiguous verbatim substring of evidenceQuote.'),
     subject: z.literal('user').optional().describe('Fixed to "user" for external MCP callers.'),
+    correctionKind: z.enum(CORRECTION_KINDS).optional()
+      .describe('Optional correction subtype. Use never_agreed only for an evidenced clarification that the user never agreed.'),
+    memory: z.object({
+      importanceTier: z.enum(IMPORTANCE_TIERS).optional(),
+      snapshotPriority: z.number().int().min(0).max(100).optional(),
+      coverageKey: z.string().trim().min(1).max(128).optional(),
+      coverageLevel: z.number().int().min(0).max(2).optional(),
+      pin: z.boolean().optional(),
+      suppressInSnapshot: z.boolean().optional(),
+      removeFromCore: z.boolean().optional(),
+      requestCore: z.boolean().optional(),
+    }).strict().optional().describe('Evidence-backed importance and snapshot policy. Use govern for explicit user pin, unpin, archive or suppression requests.'),
     userCardFacts: z
       .array(UserCardFactInputSchema)
       .max(24)
@@ -461,9 +479,10 @@ export const ProposeMemoryInputSchema = z
       .describe('Full verbatim user utterance anchoring every evidenceQuote in this batch.'),
     proposals: z
       .array(ProposalItemInputSchema)
-      .min(1)
       .max(24)
-      .describe('Non-empty list of 1-24 verified proposal items anchored in anchorText.'),
+      .describe('1-24 evidence-backed proposals. An empty list requires capacityK.'),
+    capacityK: z.number().int().min(1).optional()
+      .describe('Explicit user-requested capacity for this local user across all characters. Supply the verbatim user request in anchorText.'),
     expectedEvidenceVersion: z
       .number()
       .int()
@@ -482,7 +501,7 @@ export const ProposeMemoryInputSchema = z
       .min(1)
       .max(128)
       .optional()
-      .describe('Optional stable host message mid (from get_pending_turns/recall_context) anchoring anchorText to a chat turn.'),
+      .describe('Optional stable mid in the local JSON chat store, for example from recall_context chatHits. Omit for standalone host transcript evidence.'),
     hostGeneration: z
       .number()
       .int()
@@ -498,7 +517,10 @@ export const ProposeMemoryInputSchema = z
     parentBranchId: z.string().min(1).max(256).nullable().optional().describe('Optional parent branchId (<characterId>:<partitionId>:<threadId>) when forking lineage.'),
     forkStoryTurn: z.number().int().min(0).nullable().optional().describe('Optional non-negative fork cutoff turn on parentBranchId.'),
   })
-  .strict();
+  .strict()
+  .refine((input) => input.proposals.length > 0 || input.capacityK !== undefined, {
+    path: ['proposals'], message: 'An empty list requires capacityK.',
+  });
 
 export const ProposeMemoryOutputSchema = z.object({
   accepted: z.literal(true),
@@ -509,6 +531,19 @@ export const ProposeMemoryOutputSchema = z.object({
   anchorId: z.string(),
   experienceIds: z.array(z.string()),
   projectedFactKeys: z.array(z.string()),
+  affectedSummary: z.array(z.object({
+    experienceId: z.string(),
+    memoryId: z.string().optional(),
+    coreStatus: z.enum(CORE_STATUSES).optional(),
+    correctionKind: z.enum(CORRECTION_KINDS).optional(),
+    capacityStatus: z.literal('full_all_protected').optional(),
+    replacedMemoryId: z.string().optional(),
+    effectiveStatus: z.enum(['active', 'cancelled', 'fulfilled', 'corrected', 'superseded', 'conflict', 'unknown']),
+    latestVersionExpId: z.string(),
+    explanation: z.string(),
+  })),
+  capacityK: z.number().int().optional(),
+  capacityStatus: z.literal('full_all_protected').optional(),
 });
 
 // ----------------------------------------------------------------------------
@@ -570,151 +605,4 @@ export const ManageThreadOutputSchema = z.object({
   invalidatedExperienceIds: z.array(z.string()).optional(),
   preservedIndependentIds: z.array(z.string()).optional(),
   createdAt: z.string().optional(),
-});
-
-// ----------------------------------------------------------------------------
-// 9. append_turn
-// ----------------------------------------------------------------------------
-
-export const AppendTurnInputSchema = z
-  .object({
-    characterId: IdentifierSchema.describe('Target characterId.'),
-    threadId: IdentifierSchema.optional().describe('Target threadId; defaults to characterId.'),
-    partitionId: PartitionIdSchema.optional().describe('Target partitionId; defaults to activePartitionId.'),
-    userText: z
-      .string()
-      .min(1)
-      .max(32768)
-      .describe('Verbatim user message text to append atomically without memory extraction.'),
-    assistantText: z
-      .string()
-      .min(1)
-      .max(32768)
-      .describe('Verbatim assistant reply text to append atomically without memory extraction.'),
-    expectedGeneration: z
-      .number()
-      .int()
-      .min(1)
-      .optional()
-      .describe('Optional CAS generation from get_character/recall_context/append_turn.'),
-    expectedRevisionSeq: z
-      .number()
-      .int()
-      .min(1)
-      .optional()
-      .describe('Optional CAS revisionSeq from get_character/recall_context/append_turn.'),
-    expectedRevisionToken: z
-      .string()
-      .min(1)
-      .max(128)
-      .optional()
-      .describe('Optional CAS revisionToken from get_character/recall_context/append_turn.'),
-  })
-  .strict();
-
-export const AppendTurnOutputSchema = z.object({
-  head: BranchHeadOutputSchema,
-  userMid: z.string(),
-  assistantMid: z.string(),
-});
-
-// ----------------------------------------------------------------------------
-// 10. get_pending_turns
-// ----------------------------------------------------------------------------
-
-export const GetPendingTurnsInputSchema = z
-  .object({
-    summaryOnly: z
-      .boolean()
-      .optional()
-      .default(false)
-      .describe('When true, return only minimal pending counts and branch pointers (default false).'),
-    characterId: IdentifierSchema.optional().describe('Optional characterId filter; omit to inspect all characters.'),
-    threadId: IdentifierSchema.optional().describe('Optional threadId filter (requires characterId).'),
-    partitionId: PartitionIdSchema.optional().describe('Optional partitionId filter (requires characterId).'),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(100)
-      .optional()
-      .default(40)
-      .describe('Max undigested messages to return when summaryOnly is false (1-100, default 40).'),
-  })
-  .strict()
-  .superRefine((val, ctx) => {
-    if ((val.threadId !== undefined || val.partitionId !== undefined) && val.characterId === undefined) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['characterId'],
-        message: 'characterId is required when threadId or partitionId is specified.',
-      });
-    }
-  });
-
-const PendingBranchSummarySchema = z.object({
-  characterId: z.string(),
-  threadId: z.string(),
-  partitionId: z.string(),
-  pendingCount: z.number().int(),
-  latestOrdinal: z.number().int(),
-  latestMid: z.string(),
-});
-
-const PendingMessageOutputSchema = z.object({
-  mid: z.string(),
-  ordinal: z.number().int(),
-  role: z.enum(['user', 'assistant']),
-  text: z.string(),
-  createdAt: z.string(),
-});
-
-const ActiveCommitmentSummarySchema = z.object({
-  id: z.string(),
-  subject: SubjectRoleSchema,
-  quote: z.string(),
-  topic: z.string().nullable(),
-  occurredAt: z.number().int(),
-});
-
-export const GetPendingTurnsOutputSchema = z.object({
-  hasPending: z.boolean(),
-  pendingCount: z.number().int(),
-  branches: z.array(PendingBranchSummarySchema),
-  branchId: z.string().optional(),
-  characterId: z.string().optional(),
-  threadId: z.string().optional(),
-  partitionId: z.string().optional(),
-  evidenceVersion: z.number().int().optional(),
-  head: BranchHeadOutputSchema.optional(),
-  hasMore: z.boolean().optional(),
-  messages: z.array(PendingMessageOutputSchema).optional(),
-  activeCommitments: z.array(ActiveCommitmentSummarySchema).optional(),
-});
-
-// ----------------------------------------------------------------------------
-// 11. mark_turns_digested
-// ----------------------------------------------------------------------------
-
-export const MarkTurnsDigestedInputSchema = z
-  .object({
-    characterId: IdentifierSchema.describe('Target characterId.'),
-    threadId: IdentifierSchema.optional().describe('Target threadId; defaults to characterId.'),
-    partitionId: PartitionIdSchema.optional().describe('Target partitionId; defaults to activePartitionId.'),
-    generation: z.number().int().min(1).describe('Partition generation matching the digested messages.'),
-    lastOrdinal: z.number().int().min(0).describe('Zero-based ordinal of the last digested message in this batch.'),
-    lastMid: z.string().min(1).max(128).describe('Stable mid of the last digested message in this batch.'),
-  })
-  .strict();
-
-export const MarkTurnsDigestedOutputSchema = z.object({
-  branchId: z.string(),
-  characterId: z.string(),
-  threadId: z.string(),
-  partitionId: z.string(),
-  generation: z.number().int(),
-  lastOrdinal: z.number().int(),
-  lastMid: z.string(),
-  updated: z.boolean(),
-  evidenceVersion: z.number().int(),
 });

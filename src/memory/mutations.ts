@@ -6,6 +6,7 @@ import {
 } from '../persistence/invalidation.ts';
 import type { HostHead, PersistenceFacade } from '../persistence/types.ts';
 import { insertExperienceRow } from './anchor.ts';
+import { createCapacityTransaction } from './core-capacity.ts';
 import {
   bumpScopeVersion,
   ensureBranchRecord,
@@ -214,6 +215,7 @@ export async function applyMemoryMutation(
         bumpScopeVersion(tx.db, `branch:${branchId}`, tx.evidenceVersion);
         bumpScopeVersion(tx.db, `card:${branchId}`, tx.evidenceVersion);
         writeBranchSync(tx.db, branchId, head, tx.evidenceVersion);
+        createCapacityTransaction(tx.db, tx.evidenceVersion, Date.parse(nowIso)).refresh();
 
         return {
           applied: true,
@@ -311,6 +313,7 @@ export async function applyMemoryReset(
         bumpScopeVersion(tx.db, `branch:${branchId}`, tx.evidenceVersion);
         bumpScopeVersion(tx.db, `card:${branchId}`, tx.evidenceVersion);
         writeBranchSync(tx.db, branchId, head, tx.evidenceVersion);
+        createCapacityTransaction(tx.db, tx.evidenceVersion, Date.parse(nowIso)).refresh();
 
         return {
           applied: true,

@@ -1,5 +1,0 @@
-/bundle/*
-!/bundle/.gitkeep
-/.desktop-build-*/
-/src-tauri/target/
-/src-tauri/gen/

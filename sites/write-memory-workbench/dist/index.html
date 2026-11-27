@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+ <meta charset="utf-8">
+ <meta name="viewport" content="width=device-width,initial-scale=1">
+ <meta name="color-scheme" content="light">
+ <meta name="description" content="《养只猫》V1.0 经历驱动记忆研发工作台：里程碑、记忆、实验、工程证据和验收。">
+ <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+ <title>养只猫｜经历驱动记忆研发工作台</title>
+ <link rel="icon" href="./cat.svg" type="image/svg+xml">
+ <link rel="stylesheet" href="./style.css">
+ <script type="module" src="./app.js"></script>
+</head>
+<body>
+ <a class="skip" href="#main">跳至正文</a>
+ <div class="shell">
+  <aside id="sidebar" class="sidebar">
+   <a class="brand" href="#home"><img src="./cat.svg" alt="" width="38" height="38"><span><strong>养只猫</strong><small>经历驱动记忆研发工作台</small></span></a>
+   <nav id="nav" aria-label="工作台模块"></nav>
+   <div class="sidebar-foot"><span class="dot"></span><div><strong>独立研发台账</strong><small>不连接产品数据目录</small></div></div>
+  </aside>
+  <div class="workspace">
+   <header class="topbar">
+    <div class="top-left"><button class="icon menu" type="button" id="menu" aria-label="切换模块导航" aria-expanded="false">☰</button><span class="breadcrumb">研发工作区 <span>/</span> <strong id="location">工作台总览</strong></span></div>
+    <form id="global-search" role="search"><label class="sr-only" for="search">全站搜索</label><span aria-hidden="true">⌕</span><input type="search" id="search" name="q" placeholder="搜索记录、来源或护栏…" autocomplete="off"><button type="submit">搜索</button></form>
+    <div class="top-actions"><button type="button" id="backup" class="quiet">备份</button><button type="button" id="add" class="primary">＋ 新增记录</button></div>
+   </header>
+   <main id="main"><p class="notice">正在打开本浏览器的台账…</p></main>
+   <footer id="foot"></footer>
+  </div>
+ </div>
+ <dialog id="dialog" aria-labelledby="dialog-title"><div id="dialog-content"></div></dialog>
+ <div id="toast" class="toast" hidden role="status" aria-live="polite"></div>
+</body>
+</html>

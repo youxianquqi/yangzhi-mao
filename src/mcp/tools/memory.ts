@@ -36,6 +36,7 @@ function proposalErrorField(code: ProposeRejectionCode, reason: string, index?: 
       return index === undefined ? proposal : `${proposal}.targetId`;
     case 'TARGET_INVALID_STATE':
     case 'TARGET_CONFLICT':
+      if (index === undefined && reason.startsWith('capacityK')) return 'capacityK';
       return index === undefined ? proposal : `${proposal}.targetId`;
     case 'OWNERSHIP_MISMATCH':
       if (index !== undefined && reason.startsWith('Subject ')) return `${proposal}.targetId`;
@@ -47,7 +48,7 @@ function proposalErrorField(code: ProposeRejectionCode, reason: string, index?: 
       return 'partitionId';
     case 'INVALID_INPUT': {
       const field = reason.match(
-        /\b(anchorText|expectedEvidenceVersion|occurredAt|knownAtUser|knownAtCat|hostMid|hostGeneration|hostPosition|targetId|evidenceQuote|topic|subject|emotions|userCardFacts)\b/i,
+        /\b(anchorText|expectedEvidenceVersion|occurredAt|knownAtUser|knownAtCat|hostMid|hostGeneration|hostPosition|targetId|evidenceQuote|topic|subject|emotions|userCardFacts|capacityK|memory|correctionKind)\b/i,
       )?.[0];
       return index === undefined ? (field ?? proposal) : (field ? `${proposal}.${field}` : proposal);
     }
@@ -65,7 +66,7 @@ export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
     {
       title: 'Recall Context',
       description:
-        'Recall verified roleCore, recentMessages, evidence closures, chatHits, userCardFacts, and emotionSummary via read_both(). Call before answering on opening, past references, viewpoint checks, or after VERSION_CONFLICT/THREAD_CHANGED.',
+        'Read the opening or daily snapshot with an empty query once per session or real-world day. Use a targeted query for explicitly requested history or evidence checks. Ordinary turns reuse the host conversation.',
       inputSchema: RecallContextInputSchema,
       outputSchema: RecallContextOutputSchema,
       annotations: {
@@ -155,6 +156,7 @@ export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
           ...(args.knownAtUser !== undefined ? { knownAtUser: args.knownAtUser } : {}),
           ...(args.knownAtCat !== undefined ? { knownAtCat: args.knownAtCat } : {}),
           ...(args.longTermScope !== undefined ? { longTermScope: args.longTermScope } : {}),
+          ...(args.capacityK !== undefined ? { capacityK: args.capacityK } : {}),
           ...(args.hostMid !== undefined ? { hostMid: args.hostMid } : {}),
           ...(args.hostGeneration !== undefined ? { hostGeneration: args.hostGeneration } : {}),
           ...(args.hostPosition !== undefined ? { hostPosition: args.hostPosition } : {}),
@@ -180,6 +182,9 @@ export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
           anchorId: result.anchorId,
           experienceIds: result.experienceIds,
           projectedFactKeys: result.projectedFactKeys,
+          affectedSummary: result.affectedSummary,
+          ...(result.capacityK === undefined ? {} : { capacityK: result.capacityK }),
+          ...(result.capacityStatus === undefined ? {} : { capacityStatus: result.capacityStatus }),
         };
       }, reqCtx.mcpReq.signal),
   );

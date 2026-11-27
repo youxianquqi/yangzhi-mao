@@ -22,14 +22,17 @@ import { isKnowledgeTurn, isStoryTurn, VALID_EDGE_RELATIONS, verifyProposals } f
 const PROPOSAL_EVENT_TYPES: Record<VerifiedProposal['action'], ExperienceEventType> = {
   record: 'fact',
   commitment: 'commitment',
+  revise_commitment: 'commitment',
   cancel: 'cancel',
   fulfill: 'fulfill',
   correct: 'correction',
   link: 'link_note',
+  govern: 'link_note',
 };
 
 const PROPOSAL_TARGET_STATUSES: Partial<Record<VerifiedProposal['action'], TargetStatus>> = {
   commitment: 'active',
+  revise_commitment: 'active',
   cancel: 'cancelled',
   fulfill: 'fulfilled',
 };
@@ -287,6 +290,7 @@ export function verifyProposalBatch(
       },
       viewpoint: anchorExp.occurredAt,
       additionalEdges: input.additionalEdges,
+      allowEmpty: input.capacityK !== undefined,
       expectedEvidenceVersion: input.expectedEvidenceVersion,
     },
     {
@@ -448,7 +452,9 @@ export function insertProposalEdges(
         ? { edgeClass: 'effect', relationKind: 'status_change' }
         : proposal.action === 'correct'
           ? { edgeClass: 'effect', relationKind: 'correction' }
-          : { edgeClass: 'soft_link', relationKind: 'semantic_link' };
+          : proposal.action === 'revise_commitment'
+            ? { edgeClass: 'effect', relationKind: 'supersession' }
+            : { edgeClass: 'soft_link', relationKind: 'semantic_link' };
     edges.push({
       fromExpId: newExpId,
       toExpId: proposal.targetId,

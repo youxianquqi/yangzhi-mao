@@ -47,9 +47,6 @@ export function registerRuntimeTools(ctx: RegisterDomainToolsContext): void {
             'import_character_card',
             'propose_memory',
             'manage_thread',
-            'append_turn',
-            'get_pending_turns',
-            'mark_turns_digested',
           ],
           updatedAt: meta.updatedAt,
         };

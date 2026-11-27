@@ -17,6 +17,7 @@ import {
   resolveOrCreateAnchor,
   verifyProposalBatch,
 } from './anchor.ts';
+import { createCapacityTransaction, memoryForExperience } from './core-capacity.ts';
 import { insertProposalEmotions } from './emotions.ts';
 import {
   assertPreconditionsAndCheckReceipt,
@@ -24,19 +25,21 @@ import {
   ensureBranchRecord,
   hashProposalRequest,
   readCurrentVersionBeforeTx,
+  summarizeAffectedExperience,
   TxAbortOutcome,
   writeBranchSync,
 } from './receipts.ts';
 import { initializeRetentionState, releaseRetentionProtection } from './retention.ts';
 import type {
   Experience,
+  AffectedMemorySummary,
   ExperienceEdge,
   ProposeInput,
   ProposeResult,
   RecallUserCardFact,
   VerifiedProposal,
 } from './types.ts';
-import { buildBranchLineageLimits, resolveEffectiveStates } from './verify.ts';
+import { buildBranchLineageLimits, filterVisibleExperiences, projectVisibleExperienceStates, resolveEffectiveStates } from './verify.ts';
 
 export { applyMemoryMutation, applyMemoryReset } from './mutations.ts';
 export { recordTokenCalibrationTx } from './calibration.ts';
@@ -125,11 +128,13 @@ function persistVerifiedProposals(
   currentAuthEpoch: number,
   currentVersion: number,
   realTimeMs: number,
+  capacity: ReturnType<typeof createCapacityTransaction>,
 ): {
   createdExperiences: Experience[];
   createdEdges: ExperienceEdge[];
   experienceIds: string[];
   projectedFactKeys: string[];
+  results: { id: string; proposal: VerifiedProposal; capacity: Partial<AffectedMemorySummary> }[];
 } {
   const createdExperiences: Experience[] = [];
   const createdEdges: ExperienceEdge[] = [];
@@ -142,6 +147,7 @@ function persistVerifiedProposals(
   const visibleMap = new Map(state.experiences.map((e) => [e.id, e]));
   const projectedFactKeys = new Set<string>();
   const experienceIds: string[] = [];
+  const results: ReturnType<typeof persistVerifiedProposals>['results'] = [];
 
   for (const proposal of proposals) {
     const targetExp = proposal.targetId ? visibleMap.get(proposal.targetId) : undefined;
@@ -168,6 +174,7 @@ function persistVerifiedProposals(
         } satisfies ProposeResult);
       }
       experienceIds.push(prior.id);
+      results.push({ id: prior.id, proposal, capacity: {} });
       continue;
     }
 
@@ -190,13 +197,15 @@ function persistVerifiedProposals(
     );
     insertProposalEmotions(db, branchId, newExp, proposal, txVersion);
 
-    if ((proposal.action === 'fulfill' || proposal.action === 'cancel') && proposal.targetId !== null) {
+    if (targetExp?.branchId === branchId && targetExp.eventType === 'commitment' && proposal.targetId !== null &&
+        ['fulfill', 'cancel', 'correct', 'revise_commitment'].includes(proposal.action)) {
       releaseRetentionProtection(db, proposal.targetId, txVersion);
     }
 
     for (const key of projectUserCardFacts(db, branchId, newExp, proposal)) {
       projectedFactKeys.add(key);
     }
+    results.push({ id: newExp.id, proposal, capacity: capacity.apply(newExp, proposal, targetExp, currentVersion) });
   }
 
   return {
@@ -204,6 +213,7 @@ function persistVerifiedProposals(
     createdEdges,
     experienceIds,
     projectedFactKeys: Array.from(projectedFactKeys),
+    results,
   };
 }
 
@@ -217,6 +227,7 @@ function finalizeProposalCommit(
   currentAuthEpoch: number,
   nowIso: string,
   persisted: ReturnType<typeof persistVerifiedProposals>,
+  state: BranchLedgerState,
 ): Extract<ProposeResult, { accepted: true }> {
   bumpScopeVersion(tx.db, `branch:${branchId}`, tx.evidenceVersion);
   writeBranchSync(tx.db, branchId, head, tx.evidenceVersion);
@@ -224,6 +235,43 @@ function finalizeProposalCommit(
     bumpScopeVersion(tx.db, `card:${branchId}`, tx.evidenceVersion);
   }
 
+  const generations = new Map(tx.db.prepare('SELECT branch_id, synced_generation FROM branch_sync').all()
+    .map((row) => [String(row.branch_id), Number(row.synced_generation)]));
+  const visible = filterVisibleExperiences(
+    [...state.experiences, ...persisted.createdExperiences],
+    buildBranchLineageLimits(state.branches, branchId),
+    input.subject,
+    generations,
+  );
+  const edges = [...state.edges, ...persisted.createdEdges];
+  const { states } = projectVisibleExperienceStates(visible, edges);
+  const visibleById = new Map(visible.filter((exp) => states.has(exp.id)).map((exp) => [exp.id, exp]));
+  const affectedSummary = persisted.results.map(({ id, proposal, capacity }) => {
+    const experienceId = proposal.action === 'link' ? id : (proposal.targetId ?? id);
+    const item = memoryForExperience(tx.db, experienceId);
+    const rootState = states.get(item?.rootExpId ?? experienceId);
+    const revised = rootState?.status === 'superseded' ? rootState.sourceExpIds
+      .map((expId) => visibleById.get(expId))
+      .filter((exp): exp is Experience => exp?.eventType === 'commitment' && states.get(exp.id)?.status !== 'superseded')
+      .sort((a, b) => b.occurredAt - a.occurredAt || b.createdVersion - a.createdVersion)[0] : undefined;
+    const effective = revised ? states.get(revised.id) : rootState;
+    const latestId = effective?.latestVersionExpId ?? id;
+    const status = effective?.status;
+    const correction = status === 'corrected'
+      ? tx.db.prepare('SELECT correction_kind FROM memory_item_experiences WHERE exp_id = ?').get(latestId)
+      : undefined;
+    const summary = summarizeAffectedExperience(experienceId, status ?? 'unknown', latestId,
+      visibleById.get(latestId)?.quote ?? '', correction?.correction_kind === 'never_agreed' ? 'never_agreed'
+        : correction?.correction_kind === 'fact' ? 'fact' : undefined);
+    return {
+      ...summary,
+      ...(item ? { memoryId: item.memoryId, coreStatus: item.coreStatus } : {}),
+      ...capacity,
+      ...(capacity.capacityStatus ? {
+        explanation: `${summary.explanation}。已记录到历史库，因核心名额已满且全受保护尚未入核。`,
+      } : {}),
+    };
+  });
   const acceptedResult: Extract<ProposeResult, { accepted: true }> = {
     accepted: true,
     replay: false,
@@ -234,6 +282,10 @@ function finalizeProposalCommit(
     experiences: persisted.createdExperiences,
     edges: persisted.createdEdges,
     projectedFactKeys: persisted.projectedFactKeys,
+    affectedSummary,
+    ...(input.capacityK === undefined ? {} : { capacityK: input.capacityK }),
+    ...(affectedSummary.some((summary) => summary.capacityStatus === 'full_all_protected')
+      ? { capacityStatus: 'full_all_protected' as const } : {}),
   };
 
   tx.db
@@ -281,6 +333,13 @@ export async function commitProposals(
         input.signal?.throwIfAborted();
         const currentVersion = readCurrentVersionBeforeTx(tx.db, tx.evidenceVersion);
         assertPreconditionsAndCheckReceipt(tx.db, input, currentVersion, currentAuthEpoch, inputSha256);
+        if (input.capacityK !== undefined &&
+            (input.subject !== 'user' || !Number.isSafeInteger(input.capacityK) || input.capacityK < 1)) {
+          throw new TxAbortOutcome({
+            accepted: false, code: 'INVALID_INPUT', reason: 'capacityK must be a positive safe integer set by the user.',
+            evidenceVersion: currentVersion,
+          } satisfies ProposeResult);
+        }
 
         const branchError = ensureBranchRecord(
           tx.db,
@@ -309,6 +368,8 @@ export async function commitProposals(
           currentAuthEpoch,
         );
         const proposals = verifyProposalBatch(input, branchId, anchorExp, state, currentVersion);
+        const capacity = createCapacityTransaction(tx.db, tx.evidenceVersion, Date.parse(nowIso));
+        if (input.capacityK !== undefined) capacity.configure(input.capacityK, currentVersion);
         const persisted = persistVerifiedProposals(
           tx.db,
           branchId,
@@ -322,6 +383,7 @@ export async function commitProposals(
           currentAuthEpoch,
           currentVersion,
           realTimeMs,
+          capacity,
         );
         const acceptedResult = finalizeProposalCommit(
           tx,
@@ -333,6 +395,7 @@ export async function commitProposals(
           currentAuthEpoch,
           nowIso,
           persisted,
+          state,
         );
 
         input.signal?.throwIfAborted();

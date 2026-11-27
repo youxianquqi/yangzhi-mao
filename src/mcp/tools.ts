@@ -1,6 +1,5 @@
 import { parseCharacterCardFromBase64, type ParsedCardImport } from './character-card.ts';
 import { registerCharacterTools } from './tools/character.ts';
-import { registerDigestTools } from './tools/digest.ts';
 import { registerMemoryTools } from './tools/memory.ts';
 import { registerRuntimeTools } from './tools/runtime.ts';
 import {
@@ -25,5 +24,4 @@ export function registerWriteTools(ctx: RegisterToolsContext): void {
   registerCharacterTools(domainCtx);
   registerMemoryTools(domainCtx);
   registerThreadTools(domainCtx);
-  registerDigestTools(domainCtx);
 }

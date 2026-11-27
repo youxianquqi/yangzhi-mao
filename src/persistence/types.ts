@@ -436,6 +436,8 @@ export interface VerifiedReadScope {
   subject: SubjectRole;
   viewpoint?: number;
   expectedAuthEpoch?: number;
+  /** Use the current host index to project evidence without running maintenance. */
+  projectionOnly?: boolean;
   isAuthorized?: (head: HostHead) => boolean | Promise<boolean>;
 }
 
@@ -499,8 +501,9 @@ export interface ReconcileOptions {
 
 export interface ConsistencyCoordinator {
   /**
-   * Shared read barrier (K02) used by Desktop prompt preparation and MCP recall_context.
-   * Aligns chat view, derived indexes, and SQLite ledger to one common observation point.
+   * Shared read barrier for MCP recall and internal ledger reads.
+   * Verifies a common observation point without repairing storage. Call reconcileBranch
+   * separately on a write or maintenance path when the authoritative state needs repair.
    */
   readBoth<T>(
     scope: VerifiedReadScope,

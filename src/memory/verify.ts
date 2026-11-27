@@ -1,3 +1,4 @@
+import { CORRECTION_KINDS, IMPORTANCE_TIERS } from './types.ts';
 import type {
   BranchLineageLimit,
   BranchRecord,
@@ -7,6 +8,8 @@ import type {
   Experience,
   ExperienceEdge,
   ProposalAction,
+  MemoryProposalPolicy,
+  CorrectionKind,
   ProposalEmotion,
   ProposalUserCardFact,
   RelationKind,
@@ -21,10 +24,12 @@ import type {
 const VALID_ACTIONS = new Set<ProposalAction>([
   'record',
   'commitment',
+  'revise_commitment',
   'cancel',
   'fulfill',
   'correct',
   'link',
+  'govern',
 ]);
 
 const ALLOWED_FIELDS = new Set([
@@ -37,6 +42,8 @@ const ALLOWED_FIELDS = new Set([
   'subject',
   'userCardFacts',
   'emotions',
+  'memory',
+  'correctionKind',
 ]);
 
 const MAX_PROPOSALS_PER_BATCH = 24;
@@ -79,13 +86,40 @@ export function isKnowledgeTurn(value: unknown, occurredAt: number): boolean {
   return value === undefined || value === null || (isStoryTurn(value) && value >= occurredAt);
 }
 
-const STATE_MUTATING_ACTIONS = new Set<ProposalAction>(['cancel', 'fulfill', 'correct']);
+const COMMITMENT_UPDATES = new Set<ProposalAction>(['revise_commitment', 'cancel', 'fulfill']);
+const STATE_MUTATING_ACTIONS = new Set<ProposalAction>([...COMMITMENT_UPDATES, 'correct', 'govern']);
 const BARE_DISMISSAL_BLOCKED_ACTIONS = new Set<ProposalAction>([
   'cancel',
   'fulfill',
   'correct',
   'commitment',
+  'revise_commitment',
+  'govern',
 ]);
+
+function isMemoryPolicy(value: unknown): value is MemoryProposalPolicy {
+  if (!isPlainRecord(value) || Object.keys(value).length === 0) return false;
+  return Object.entries(value).every(([key, entry]) => {
+    switch (key) {
+      case 'importanceTier':
+        return IMPORTANCE_TIERS.some((tier) => tier === entry);
+      case 'snapshotPriority':
+        return isStoryTurn(entry) && entry <= 100;
+      case 'coverageLevel':
+        return isStoryTurn(entry) && entry <= 2;
+      case 'coverageKey':
+        return typeof entry === 'string' && entry.trim() === entry && entry.length > 0 && entry.length <= 128;
+      case 'pin':
+      case 'suppressInSnapshot':
+      case 'removeFromCore':
+      case 'requestCore':
+        return typeof entry === 'boolean';
+      default:
+        return false;
+    }
+  }) && !(value.removeFromCore && (value.requestCore || value.pin || value.importanceTier === 'pinned')) &&
+    !(value.pin === false && value.importanceTier === 'pinned');
+}
 
 function reject(
   code: VerifyRejectionCode,
@@ -377,10 +411,23 @@ export function hasCompleteHardProof(
   return collectCompleteHardProofs(visibleIds, edges).has(expId);
 }
 
+/** Project effects only after their targets and at least one witness group are visible. */
+export function projectVisibleExperienceStates(
+  visible: readonly Experience[],
+  edges: readonly ExperienceEdge[],
+) {
+  const proofs = collectCompleteHardProofs(new Set(visible.map((exp) => exp.id)), edges, true);
+  return {
+    proofs,
+    states: resolveEffectiveStates(visible.filter((exp) => proofs.has(exp.id)), edges),
+  };
+}
+
 /** Select one complete, non-cyclic witness per provable experience. */
 export function collectCompleteHardProofs(
   visibleIds: ReadonlySet<string>,
   edges: readonly ExperienceEdge[],
+  requireEffectTargets = false,
 ): Map<string, readonly string[]> {
   interface Witness {
     childId: string;
@@ -398,6 +445,17 @@ export function collectCompleteHardProofs(
       groups.set(edge.witnessGroup, witness);
     }
     witness.parents.add(edge.toExpId);
+  }
+  if (requireEffectTargets) {
+    for (const edge of edges) {
+      if (edge.edgeClass !== 'effect' || !visibleIds.has(edge.fromExpId)) continue;
+      let groups = proofs.get(edge.fromExpId);
+      if (!groups) {
+        groups = new Map([[0, { childId: edge.fromExpId, parents: new Set(), remaining: 0 }]]);
+        proofs.set(edge.fromExpId, groups);
+      }
+      for (const witness of groups.values()) witness.parents.add(edge.toExpId);
+    }
   }
   const dependents = new Map<string, Witness[]>();
   const complete = new Map<string, readonly string[]>();
@@ -564,10 +622,12 @@ function computeNodeState(
       sourceIds.add(sid);
     }
     // If a modifying experience itself was cancelled or superseded, its effect does not apply.
-    if (sourceState.latestVersionExpId !== source.id && sourceState.status === 'superseded') {
+    if (edge.relationKind !== 'supersession' && sourceState.latestVersionExpId !== source.id &&
+        sourceState.status === 'superseded') {
       continue;
     }
-    if (sourceState.status === 'cancelled' && source.targetStatus !== 'cancelled') {
+    if (edge.relationKind !== 'supersession' && sourceState.status === 'cancelled' &&
+        source.targetStatus !== 'cancelled') {
       continue;
     }
 
@@ -579,6 +639,7 @@ function computeNodeState(
     if (cmp > 0) {
       latestOccurredAt = source.occurredAt;
       latestVersion = source.createdVersion;
+      latestExpId = exp.id;
       latestOutcomes.clear();
       latestVersionIds.clear();
       contingent = false;
@@ -592,6 +653,8 @@ function computeNodeState(
       if (outcome === 'corrected' || outcome === 'superseded') {
         latestExpId = sourceState.latestVersionExpId;
         latestVersionIds.add(latestExpId);
+      } else if (outcome === 'cancelled' || outcome === 'fulfilled') {
+        latestExpId = source.id;
       }
     }
   }
@@ -606,7 +669,7 @@ function computeNodeState(
   return {
     expId: exp.id,
     status,
-    latestVersionExpId: status === 'corrected' || status === 'superseded' ? latestExpId : exp.id,
+    latestVersionExpId: status === 'conflict' || status === 'unknown' ? exp.id : latestExpId,
     sourceExpIds: Array.from(sourceIds),
   };
 }
@@ -667,7 +730,7 @@ export function verifyProposals(
     return reject('INVALID_INPUT', 'expectedEvidenceVersion must be a non-negative integer.');
   }
 
-  if (!Array.isArray(rawProposals) || rawProposals.length === 0) {
+  if (!Array.isArray(rawProposals) || (!context.allowEmpty && rawProposals.length === 0)) {
     return reject('INVALID_INPUT', 'proposals must be a non-empty array.');
   }
   if (rawProposals.length > MAX_PROPOSALS_PER_BATCH) {
@@ -809,6 +872,18 @@ export function verifyProposals(
       return parsedEmotions.rejection;
     }
 
+    const memory = raw.memory;
+    if ((memory !== undefined && (!isMemoryPolicy(memory) || typedAction === 'link')) ||
+        (typedAction === 'govern' && (proposalSubject !== 'user' || memory === undefined ||
+          raw.userCardFacts !== undefined || raw.emotions !== undefined))) {
+      return reject('INVALID_INPUT', 'Invalid memory policy or governance proposal.', i);
+    }
+    const correctionKind = raw.correctionKind as CorrectionKind | undefined;
+    if (correctionKind !== undefined &&
+        (typedAction !== 'correct' || !CORRECTION_KINDS.includes(correctionKind))) {
+      return reject('INVALID_INPUT', 'correctionKind requires a valid correct proposal.', i);
+    }
+
     const dedupeKey = `${typedAction}\0${targetId ?? ''}\0${evidenceQuote}`;
     if (batchKeys.has(dedupeKey)) {
       return reject('TARGET_CONFLICT', 'Duplicate proposal entry in the same batch.', i);
@@ -824,6 +899,8 @@ export function verifyProposals(
       subject: proposalSubject,
       ...(parsedFacts.facts !== undefined ? { userCardFacts: parsedFacts.facts } : {}),
       ...(parsedEmotions.emotions !== undefined ? { emotions: parsedEmotions.emotions } : {}),
+      ...(isMemoryPolicy(memory) ? { memory } : {}),
+      ...(correctionKind !== undefined ? { correctionKind } : {}),
     });
   }
 
@@ -920,7 +997,13 @@ export function verifyProposals(
         );
       }
 
-      if (proposal.action === 'cancel' || proposal.action === 'fulfill') {
+      if (proposal.action === 'govern') continue;
+
+      if (proposal.correctionKind === 'never_agreed' && target.eventType !== 'commitment') {
+        return reject('TARGET_INVALID_STATE', 'never_agreed requires a commitment target.', i);
+      }
+
+      if (COMMITMENT_UPDATES.has(proposal.action)) {
         if (target.eventType !== 'commitment') {
           return reject(
             'TARGET_INVALID_STATE',
@@ -936,7 +1019,7 @@ export function verifyProposals(
           );
         }
       } else if (proposal.action === 'correct') {
-        if (currentState.status !== 'active') {
+        if (currentState.status !== 'active' && currentState.status !== 'cancelled' && currentState.status !== 'fulfilled') {
           return reject(
             'TARGET_INVALID_STATE',
             `Target "${target.id}" is in state "${currentState.status}" and cannot be corrected again directly.`,
