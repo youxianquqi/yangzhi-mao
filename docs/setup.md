@@ -24,7 +24,7 @@
 
 ## 独立后台整理
 
-前台新会话或跨现实日首次对话调用一次 `recall_context({ characterId, query: "" })`，把 `renderedContext` 带入宿主上下文。当天普通聊天零写工具、零逐轮召回。明确追问旧事时带主题查史，明确记住、取消或更正时按证据提交。本节提示词可独立用于宿主后台任务。
+前台新会话或跨现实日首次对话调用一次 `recall_context({ characterId, subject: "cat", query: "" })`，把 `renderedContext` 带入宿主上下文。当天普通聊天零写工具、零逐轮召回。明确追问旧事时带主题查史，明确记住、取消或更正时按证据提交。本节提示词可独立用于宿主后台任务。
 
 > **重要提醒**：
 > 1. **务必在宿主左侧独立的 `Automations`（Antigravity）或 `Scheduled`（Codex）面板中新建定时任务**，**不要在陪聊窗口里用 `/schedule` 注册**；
@@ -40,3 +40,5 @@
 3. 按主题带 query 调用 recall_context，核对目标、状态与 evidenceVersion。AI 从增量原话结构化提出 record、commitment、revise_commitment、fulfill、cancel、correct；必要时提议 importanceTier、userCardFacts、emotions。按原话分批调用 propose_memory，提供逐字 anchorText，不把宿主日志的位置当成产品 JSON 的 hostMid。用户当时未答应时用 correct 加 correctionKind: "never_agreed"。coreStatus 为 archived_history 的成功回执也已经入库。
 4. 按宿主会话和稳定消息位置生成 requestId。完全相同的载荷用原 ID 重试；版本冲突时重新查证，用新 ID 提交。仅在片段已提交或已判定跳过时推进连续处理游标，保留其他片段直到下次重试。原子更新 <DATA_DIR>/host-digest-cursor.json。
 ```
+
+宿主能提供稳定消息坐标时，前台和后台都传入同一 `sourceMessage: { host, sessionId, messageId }`。三项取自宿主名称、原始会话及消息位置；不要使用原文、内容摘要、当前工作会话或随机数代替。不同操作各用自己的 `requestId`。缺少可靠坐标时省略 `sourceMessage`，系统仅保证相同请求的重放。

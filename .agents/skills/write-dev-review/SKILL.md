@@ -17,6 +17,6 @@ description: 《养只猫》PR 与提交前自检清单：核验锁序、read_bo
    - 对话生成与语义提取（用户卡片、情绪标签、记忆提议）是否完全交由 AI 主导，未引入无 AI 降级路径或正则/规则式 NLP 猜解？
    - Memory Core 是否对输入执行确定性校验（逐字连续子串、区间、CAS 版本与 `hard_proof` 闭包），不凭空补全或猜测？
 4. **接口契约、Schema 与 Skill 同步**
-   - 改动 `src/mcp/`、`src/memory/` 或 `src/persistence/` 的导出接口、工具入参/出参或错误码时，是否同步更新 [docs/api-reference.md](../../docs/api-reference.md)、Zod `.describe()` 与 `.agents/skills/`（不重复堆砌参数表）？
+   - 改动 `src/mcp/`、`src/memory/` 或 `src/persistence/` 的导出接口、工具入参/出参或错误码时，是否同步更新 [docs/api-reference.md](../../../docs/api-reference.md)、Zod `.describe()` 与 `.agents/skills/`（不重复堆砌参数表）？
 5. **四态设计笔记流转**
    - 若本次改动落地了 `.agents/notes/proposed/` 中的设计方案，是否已将其迁入 `.agents/notes/implemented/` 并改写为现在时？若否决了既有方向，是否在 `.agents/notes/rejected/` 补齐简要理由？

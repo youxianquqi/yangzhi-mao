@@ -10,7 +10,8 @@
     "check": "tsc --noEmit",
     "mcp": "node --experimental-strip-types src/mcp/server.ts",
     "test:persistence": "node --experimental-strip-types --test \"test/persistence/*.test.ts\"",
-    "test": "node --experimental-strip-types --test \"test/**/*.test.ts\""
+    "test": "node --experimental-strip-types --test \"test/**/*.test.ts\"",
+    "test:inproc": "node --experimental-strip-types --test --test-isolation=none \"test/**/*.test.ts\""
   },
   "dependencies": {
     "@modelcontextprotocol/core": "^2.4.0",

@@ -8,6 +8,7 @@ import {
 } from '../schemas.ts';
 import {
   type RegisterDomainToolsContext,
+  registerValidatedTool,
   requireWriteAuthorization,
   resolveClientSource,
   resolveThreadScope,
@@ -48,7 +49,7 @@ function proposalErrorField(code: ProposeRejectionCode, reason: string, index?: 
       return 'partitionId';
     case 'INVALID_INPUT': {
       const field = reason.match(
-        /\b(anchorText|expectedEvidenceVersion|occurredAt|knownAtUser|knownAtCat|hostMid|hostGeneration|hostPosition|targetId|evidenceQuote|topic|subject|emotions|userCardFacts|capacityK|memory|correctionKind)\b/i,
+        /\b(sourceMessage(?:\.(?:host|sessionId|messageId))?|anchorId|anchorText|expectedEvidenceVersion|occurredAt|knownAtUser|knownAtCat|hostMid|hostGeneration|hostPosition|targetId|evidenceQuote|topic|subject|emotions|userCardFacts|capacityK|memory|correctionKind)\b/i,
       )?.[0];
       return index === undefined ? (field ?? proposal) : (field ? `${proposal}.${field}` : proposal);
     }
@@ -61,12 +62,13 @@ function proposalErrorField(code: ProposeRejectionCode, reason: string, index?: 
 export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
   const { server, facade, memoryCore, safeMode, executeTool } = ctx;
 
-  server.registerTool(
+  registerValidatedTool(
+    server,
     'recall_context',
     {
       title: 'Recall Context',
       description:
-        'Read the opening or daily snapshot with an empty query once per session or real-world day. Use a targeted query for explicitly requested history or evidence checks. Ordinary turns reuse the host conversation.',
+        'Read the opening or daily snapshot with an empty query once per session or real-world day. For companion replies set subject to "cat", including when looking up history. Related records may leave the answer unknown. Ordinary turns reuse the host conversation.',
       inputSchema: RecallContextInputSchema,
       outputSchema: RecallContextOutputSchema,
       annotations: {
@@ -116,7 +118,8 @@ export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
       }, reqCtx.mcpReq.signal),
   );
 
-  server.registerTool(
+  registerValidatedTool(
+    server,
     'propose_memory',
     {
       title: 'Propose Memory',
@@ -144,6 +147,7 @@ export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
           partitionId: scope.partitionId,
           source: clientSource,
           requestId: args.requestId,
+          sourceMessage: args.sourceMessage,
           subject: args.subject,
           anchorText: args.anchorText,
           proposals: args.proposals,

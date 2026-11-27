@@ -131,8 +131,8 @@ export const RecallContextInputSchema = z
     threadId: IdentifierSchema.optional().describe('Target threadId; defaults to characterId (the default thread).'),
     partitionId: PartitionIdSchema.optional().describe('Target partitionId; defaults to the thread activePartitionId.'),
     subject: SubjectRoleSchema.optional()
-      .default('user')
-      .describe('Knowledge viewpoint subject ("user" or "cat", default "user").'),
+      .default('cat')
+      .describe('Knowledge viewpoint subject ("cat" or "user", default "cat" for safe companion recall; background digest should pass "user").'),
     query: z
       .string()
       .max(2000)
@@ -258,6 +258,8 @@ export const RecallContextOutputSchema = z.object({
     .enum(['head_unstable', 'store_instance_mismatch', 'branch_sync_stale', 'auth_revoked'])
     .optional(),
   sufficiency: z.enum(['sufficient_exact', 'sufficient_approx', 'insufficient']),
+  missingRequiredMemoryIds: z.array(z.string()).optional(),
+  l2Topics: z.array(z.string()).optional(),
   branchId: z.string(),
   subject: SubjectRoleSchema,
   viewpoint: z.number().int(),
@@ -467,6 +469,11 @@ export const ProposeMemoryInputSchema = z
     threadId: IdentifierSchema.optional().describe('Target threadId; defaults to characterId.'),
     partitionId: PartitionIdSchema.optional().describe('Target partitionId; defaults to activePartitionId.'),
     requestId: RequestIdSchema,
+    sourceMessage: z.object({
+      host: z.string().trim().min(1).max(256),
+      sessionId: z.string().trim().min(1).max(256),
+      messageId: z.string().trim().min(1).max(256),
+    }).strict().optional().describe('Stable host, session and message coordinates shared by foreground and digest. Never derive from message text.'),
     subject: z
       .literal('user')
       .optional()

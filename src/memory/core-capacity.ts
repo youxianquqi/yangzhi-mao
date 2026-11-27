@@ -134,7 +134,7 @@ export function createCapacityTransaction(db: DatabaseSync, version: number, now
     }
   }
 
-  type Valuation = { item: MemoryItem; coverage: number; activation: number };
+  type Valuation = { item: MemoryItem; group: string; coverage: number; activation: number };
   function value(item: MemoryItem): Valuation {
     const original = root(item);
     let turn = turnsByBranch.get(original.branchId);
@@ -151,6 +151,8 @@ export function createCapacityTransaction(db: DatabaseSync, version: number, now
     };
     return {
       item,
+      group: item.coverageKey === null ? 'id:' + item.memoryId
+        : JSON.stringify([original.branchId, original.subject, item.coverageKey]),
       coverage: TIER_WEIGHT[item.pinned ? 'pinned' : item.importanceTier] * item.coverageLevel / 2,
       activation: ACTIVATION_WEIGHT * computeEffectiveActivation(original, retention, turn, nowMs),
     };
@@ -158,14 +160,10 @@ export function createCapacityTransaction(db: DatabaseSync, version: number, now
 
   // Keep the strongest coverage of each AI-specified concern. Omitting the key makes
   // an item independent. Each exchange touches at most the entrant and victim groups.
-  function coverageGroup({ item }: Valuation): string {
-    return item.coverageKey === null ? `id:${item.memoryId}` : `key:${item.coverageKey}`;
-  }
-
   function groups(items: Valuation[]): Map<string, Valuation[]> {
     const result = new Map<string, Valuation[]>();
     for (const entry of items) {
-      const key = coverageGroup(entry);
+      const key = entry.group;
       const group = result.get(key) ?? [];
       group.push(entry);
       result.set(key, group);
@@ -176,11 +174,11 @@ export function createCapacityTransaction(db: DatabaseSync, version: number, now
 
   function nextVictim(items: Valuation[], entrant?: Valuation): { victim: Valuation; gain: number } | undefined {
     const byGroup = groups(items);
-    const entrantKey = entrant && coverageGroup(entrant);
+    const entrantKey = entrant?.group;
     let best: { victim: Valuation; gain: number } | undefined;
     for (const victim of items) {
       if (victim.item.coreStatus === 'protected_core') continue;
-      const key = coverageGroup(victim);
+      const key = victim.group;
       const [first, second] = byGroup.get(key)!;
       const remaining = first === victim ? (second?.coverage ?? 0) : first.coverage;
       const removal = first.coverage - remaining + victim.activation;
@@ -199,7 +197,7 @@ export function createCapacityTransaction(db: DatabaseSync, version: number, now
     const desired = desiredCoreStatus(item, original);
     const entrant = value(item);
     const items = coreItems().map(value);
-    const prior = groups(items).get(coverageGroup(entrant))?.[0]?.coverage ?? 0;
+    const prior = groups(items).get(entrant.group)?.[0]?.coverage ?? 0;
     const marginal = Math.max(0, entrant.coverage - prior) + entrant.activation;
     if (!required && desired !== 'protected_core' && marginal < ADMISSION_THRESHOLD) return {};
     if (items.length < capacity()) {
@@ -207,7 +205,7 @@ export function createCapacityTransaction(db: DatabaseSync, version: number, now
       return {};
     }
     const best = nextVictim(items, entrant);
-    if (best && best.gain > REPLACEMENT_DELTA) {
+    if (best && (desired === 'protected_core' || best.gain > REPLACEMENT_DELTA)) {
       setStatus.run('archived_history', version, best.victim.item.memoryId);
       setStatus.run(desired, version, item.memoryId);
       return { replacedMemoryId: best.victim.item.memoryId };

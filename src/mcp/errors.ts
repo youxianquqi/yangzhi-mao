@@ -94,6 +94,8 @@ function inferInvalidInputField(message: string): string | undefined {
   if (/\bpartitionId\b/i.test(message)) return 'partitionId';
   if (/\bexpectedEvidenceVersion\b/i.test(message)) return 'expectedEvidenceVersion';
   if (/\brequestId\b/i.test(message)) return 'requestId';
+  const sourceMsgField = message.match(/\bsourceMessage(?:\.(?:host|sessionId|messageId))?\b/)?.[0];
+  if (sourceMsgField) return sourceMsgField;
   if (/\banchorText\b/i.test(message)) return 'anchorText';
   if (/\bevidenceQuote\b/i.test(message)) return 'evidenceQuote';
   if (/\btargetId\b/i.test(message)) return 'targetId';
@@ -211,7 +213,10 @@ export function toStructuredError(error: unknown): McpStructuredError {
 
   if (error instanceof ZodError) {
     const first = error.issues[0];
-    const field = first?.path && first.path.length > 0 ? first.path.join('.') : undefined;
+    const extraKey = first && 'keys' in first && Array.isArray(first.keys) && typeof first.keys[0] === 'string'
+      ? first.keys[0]
+      : undefined;
+    const field = first?.path && first.path.length > 0 ? first.path.join('.') : extraKey;
     const msg = first ? sanitizeDiagnosticText(first.message) : 'Invalid input parameters.';
     return {
       code: 'INVALID_INPUT',

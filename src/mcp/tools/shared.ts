@@ -4,7 +4,9 @@ import {
   type CallToolResult,
   type McpServer,
   type ServerContext,
+  type ToolAnnotations,
 } from '@modelcontextprotocol/server';
+import type { z } from 'zod';
 import type {
   CharacterRecord,
   PersistenceFacade,
@@ -253,6 +255,49 @@ export async function resolveThreadScope(
   }
 
   return { character, thread, characterId, threadId, partitionId };
+}
+
+/**
+ * Registers a tool while preserving full Zod JSON Schema exposure in `tools/list`
+ * and routing `tools/call` input validation errors through `toMcpToolErrorResult`.
+ */
+export function registerValidatedTool<
+  InputSchema extends z.ZodType,
+  OutputSchema extends z.ZodType,
+>(
+  server: McpServer,
+  name: string,
+  config: {
+    title?: string;
+    description?: string;
+    inputSchema: InputSchema;
+    outputSchema: OutputSchema;
+    annotations?: ToolAnnotations;
+  },
+  cb: (args: z.infer<InputSchema>, ctx: ServerContext) => Promise<CallToolResult>,
+): void {
+  const schema = config.inputSchema;
+  const std = schema['~standard'];
+  const deferredInputSchema = {
+    '~standard': {
+      version: std.version,
+      vendor: std.vendor,
+      jsonSchema: std.jsonSchema,
+      validate: (value: unknown) => ({ value }),
+    },
+  } as unknown as InputSchema;
+
+  server.registerTool(
+    name,
+    { ...config, inputSchema: deferredInputSchema } as never,
+    (async (rawArgs: unknown, reqCtx: ServerContext) => {
+      const parsed = schema.safeParse(rawArgs ?? {});
+      if (!parsed.success) {
+        return toMcpToolErrorResult(parsed.error);
+      }
+      return cb(parsed.data, reqCtx);
+    }) as never,
+  );
 }
 
 /**

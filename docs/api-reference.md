@@ -16,17 +16,17 @@
 
 ### 1.1 MCP 工具全表（8 个已注册工具）
 
-前台新会话或跨现实日首次对话调用一次 `recall_context({ characterId, query: "" })`。日常聊天沿用宿主上下文，用户明确追问时带主题查史。后台独立读取宿主本地聊天记录增量，通过 `propose_memory` 批量提交，记录未变化时直接返回 `NOOP`。后台任务的增量游标由宿主管理。
+前台新会话或跨现实日首次对话调用一次 `recall_context({ characterId, subject: "cat", query: "" })`。日常聊天沿用宿主上下文，用户明确追问时带主题查史。后台独立读取宿主本地聊天记录增量，通过 `propose_memory` 批量提交，记录未变化时直接返回 `NOOP`。后台任务的增量游标由宿主管理。
 
 | 工具名 | 读写属性 | 关键入参（Zod 校验） | 核心返回字段 | 并发与写保护约束 |
 | --- | --- | --- | --- | --- |
 | `get_runtime_status` | 只读 | `{}`（strict） | `status`, `protocol`, `serverName`, `serverVersion`, `clientSource`, `storeInstanceId`, `authEpoch`, `safeMode`, `characterCount`, `capabilities`, `updatedAt` | 可并发 |
 | `list_characters` | 只读 | `{}`（strict） | `characters: CharacterSummary[]`（按 `characterId` 排序） | 可并发 |
 | `get_character` | 只读 | `characterId`, `includeThreads?=true` | `character`, `threads: ThreadSummary[]`（含各分区 `generation`/`revisionSeq`/`revisionToken`） | 可并发 |
-| `recall_context` | 只读 | `characterId`, `threadId?`, `partitionId?`, `subject?='user'`, `query?=''`, `viewpoint?`, `tokenBudget?`, `recentMessageLimit?`, `maxCandidates?`, `roleCoreChars?`, `provider?`, `model?` | `status` (`verified`/`degraded`), `sufficiency`, `evidenceVersion`, `head`, `roleCore`, `recentMessages`, `evidence`, `chatHits`, `userCardFacts`, `emotionSummary?`, `effectiveStates`, `renderedContext`, `totalEstimatedTokens`, `tokenBudget` | 走 `read_both()`，结合 `retention_state` 排序与 `token_calibration` 校准；交付前二次核验 `authEpoch` 与 `storeInstanceId`；`renderedContext` 纯视图渲染不重复计费 |
+| `recall_context` | 只读 | `characterId`, `threadId?`, `partitionId?`, `subject?='cat'`, `query?=''`, `viewpoint?`, `tokenBudget?`, `recentMessageLimit?`, `maxCandidates?`, `roleCoreChars?`, `provider?`, `model?` | `status` (`verified`/`degraded`), `sufficiency`, `evidenceVersion`, `head`, `roleCore`, `recentMessages`, `evidence`, `chatHits`, `userCardFacts`, `emotionSummary?`, `effectiveStates`, `renderedContext`, `totalEstimatedTokens`, `tokenBudget` | 走 `read_both()`，结合 `retention_state` 排序与 `token_calibration` 校准；交付前二次核验 `authEpoch` 与 `storeInstanceId`；`renderedContext` 纯视图渲染不重复计费 |
 | `create_character` | 写入 | `characterId?`, `name`, `description`, `greeting?`, `structuredProfile?`, `activePartitionId?` | `characterId`, `name`, `description`, `greeting`, `structuredProfile?`, `activePartitionId`, `defaultThreadDeleted`, `createdAt`, `updatedAt` | `SAFE_MODE=1` 拒绝；持 `{ membership, threads }` 锁；重复 ID 抛 `CHARACTER_EXISTS` |
 | `import_character_card` | 写入 | `dataBase64`（<=8MB 字符）, `format?='auto'|'png'|'json'`, `characterId?`, `activePartitionId?` | `imported: true`, `sourceFormat`, `cardSpec`, `character` | `SAFE_MODE=1` 拒绝；持 `{ membership, threads }` 锁 |
-| `propose_memory` | 写入 | `characterId`, `threadId?`, `partitionId?`, `requestId`, `subject?='user'`, `anchorText`, `proposals[]`, `capacityK?`, `expectedEvidenceVersion?`, `occurredAt?`, `knownAtUser?`, `knownAtCat?`, `longTermScope?`, `hostMid?`, `hostGeneration?`, `hostPosition?`, `parentBranchId?`, `forkStoryTurn?` | `accepted`, `replay`, `source`, `branchId`, `evidenceVersion`, `anchorId`, `experienceIds`, `projectedFactKeys`, `affectedSummary`, `capacityK?`, `capacityStatus?` | `SAFE_MODE=1` 拒绝。外部主体固定为 `user`，请求按 `(source, requestId)` 幂等。传 `hostMid` 时校验宿主原话。 |
+| `propose_memory` | 写入 | `characterId`, `threadId?`, `partitionId?`, `requestId`, `sourceMessage?`, `subject?='cat'`, `anchorText`, `proposals[]`, `capacityK?`, `expectedEvidenceVersion?`, `occurredAt?`, `knownAtUser?`, `knownAtCat?`, `longTermScope?`, `hostMid?`, `hostGeneration?`, `hostPosition?`, `parentBranchId?`, `forkStoryTurn?` | `accepted`, `replay`, `source`, `branchId`, `evidenceVersion`, `anchorId`, `experienceIds`, `projectedFactKeys`, `affectedSummary`, `capacityK?`, `capacityStatus?` | `SAFE_MODE=1` 拒绝。外部主体固定为 `user`，请求按 `(source, requestId)` 幂等。传 `hostMid` 时校验宿主原话。 |
 | `manage_thread` | 写入 | `action: 'create'|'reset'`, `characterId`, `threadId?`, `partitionId?`, `name?`（create 必填）, `expectedGeneration?`, `expectedRevisionSeq?`, `expectedRevisionToken?`, `expectedEvidenceVersion?`（旧客户端兼容字段） | `action`, `characterId`, `threadId`, `partitionId`, `branchId`, `name?`, `generation`, `revisionSeq`, `revisionToken`, `evidenceVersion?`, `invalidatedExperienceIds?`, `preservedIndependentIds?`, `createdAt?` | `SAFE_MODE=1` 拒绝；`create` 持 `membership` 锁；`reset` 持 `threads` 锁 + CAS + 强制对账 |
 
 ### 1.2 MCP 模块导出函数与类
@@ -49,8 +49,8 @@
 
 | 调用方式 | 默认预算 | 行为 |
 | --- | --- | --- |
-| `recall_context({ characterId, query: "" })` | `maxCandidates=100`，`tokenBudget=8192` | 只预载可见、未抑制的 `core` / `protected_core` 事项。边界、称呼与活跃承诺优先，其后按显式快照优先级排序。快照保留证明坐标，隐藏会旁带其他内容的完整原话。 |
-| `recall_context({ characterId, query })` | `maxCandidates=48`，`tokenBudget=2048`，`recentMessageLimit=12` | 短语、Bigram 和 FTS5 查询全部可见的历史，包括退档事项和归档聊天分片。补齐强关系以及更正、取消和兑现的证据闭包。聊天命中带 `branchId`、`generation`、`mid` 和 `ordinal`。 |
+| `recall_context({ characterId, subject: "cat", query: "" })` | `maxCandidates=100`，`tokenBudget=8192` | 只预载可见、未抑制的 `core` / `protected_core` 事项。边界、称呼与活跃承诺优先，其后按显式快照优先级排序。快照保留证明坐标，隐藏会旁带其他内容的完整原话。 |
+| `recall_context({ characterId, subject: "cat", query })` | `maxCandidates=48`，`tokenBudget=2048`，`recentMessageLimit=12` | 短语、Bigram 和 FTS5 查询全部可见的历史，包括退档事项和归档聊天分片。补齐强关系以及更正、取消和兑现的证据闭包。聊天命中带 `branchId`、`generation`、`mid` 和 `ordinal`。 |
 
 `maxCandidates` 限制装配的证据节点数，每项可能占多个节点。(K) 限制核心事项数。召回的 `evidence` 在经历关联稳定事项时带 `memoryId`、`coreStatus` 与可选 `correctionKind`。情绪投影按主体与类别各选最多五条可见有效样本，可按历史视点重算。召回、渲染和该投影都不强化激活度，也不改变核心资格。
 
@@ -200,3 +200,16 @@
 2. **禁止裸改文件或 SQLite**：聊天写入走 `facade.chat.publishTurn` / `publishMutation`，记忆写入走 `memoryCore.propose` / `mutate` / `reset`（或 `facade.memory.commitLedgerTx`），否则会破坏 `revisionToken`、`branch_sync` 与搜索索引水位。
 3. **只读召回必走 `read_both()`**：新增任何只读查询接口（如开场快照、带主题查询）都应在 `facade.coordinator.readBoth()` 回调内读 `ctx.snapshot.db`，确保不读到跨存储撕裂状态。
 4. **MCP 错误必须脱敏**：新注册 MCP 工具统一用 `executeTool` + `McpToolError`（或让 `toMcpToolErrorResult` 捕获），严禁向客户端直接透传原始文件系统路径、SQLite 报错或环境变量。
+
+### 来源与召回语义
+
+宿主能提供稳定消息坐标时，前台和后台都传入同一 `sourceMessage: { host, sessionId, messageId }`。三项取自宿主名称、原始会话及消息位置；不要使用原文、内容摘要、当前工作会话或随机数代替。不同操作各用自己的 `requestId`。缺少可靠坐标时省略 `sourceMessage`，系统仅保证相同请求的重放。
+
+同一来源上相同的动作、目标、主体与逐字断言复用经历；同一条发言可以支持多项断言。需要随后固定既有事项时，用治理提议指定目标。读取视点默认 `cat` 以防陪伴开场误读仅用户知情的内容，后台查证显式传 `user`。
+
+开放查史有相关且闭合的证据时最多报告 sufficient_approx，原文未说明的细节由宿主保留未知。查史只返回相关消息与证据。预算和 totalEstimatedTokens 以实际送入宿主的 renderedContext 及当前估算器为准；角色文字使用剩余预算，必备开场事项若无法交付，返回 insufficient 和 missingRequiredMemoryIds。普通换入使用收益门槛，硬保护优先选择损失最小的可移出项。
+
+
+### 多级开场读取（L0 / L1 / L2 / L3）
+
+默认开场快照按 L0（称呼 `name`、角色核心设定 `roleCore`、硬边界 `boundary`、活跃约定）→ L1（默认最多展开 25 条高优先级核心事项）→ L2（超出 L1 的其余核心事项以 `l2Topics` 紧凑主题目录提示，聊到时再按需查史）分级装配；显式传入 `maxCandidates`（如 `200`）可按调用方上限展开全部核心事项。

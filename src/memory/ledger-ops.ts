@@ -11,6 +11,7 @@ import {
   type BranchLedgerState,
   buildProposedExperience,
   canReusePriorExperience,
+  findReusableAnchorVariant,
   insertExperienceRow,
   insertProposalEdges,
   loadActiveStateForBranch,
@@ -149,7 +150,8 @@ function persistVerifiedProposals(
   const experienceIds: string[] = [];
   const results: ReturnType<typeof persistVerifiedProposals>['results'] = [];
 
-  for (const proposal of proposals) {
+  for (let proposalIndex = 0; proposalIndex < proposals.length; proposalIndex++) {
+    const proposal = proposals[proposalIndex];
     const targetExp = proposal.targetId ? visibleMap.get(proposal.targetId) : undefined;
     const newExp = buildProposedExperience(
       branchId,
@@ -175,6 +177,30 @@ function persistVerifiedProposals(
       }
       experienceIds.push(prior.id);
       results.push({ id: prior.id, proposal, capacity: {} });
+      continue;
+    }
+
+    const variant = findReusableAnchorVariant(
+      anchorExp.id,
+      newExp,
+      [...state.experiences, ...createdExperiences],
+      [...state.edges, ...createdEdges],
+      proposal,
+      input.additionalEdges,
+      currentAuthEpoch,
+    );
+    if (variant.kind === 'ambiguous') {
+      throw new TxAbortOutcome({
+        accepted: false,
+        code: 'AMBIGUOUS_PROPOSAL',
+        reason: 'Multiple matching candidates exist under the same original; specify targetId or a more complete verbatim quote.',
+        proposalIndex,
+        evidenceVersion: currentVersion,
+      } satisfies ProposeResult);
+    }
+    if (variant.kind === 'unique') {
+      experienceIds.push(variant.experience.id);
+      results.push({ id: variant.experience.id, proposal, capacity: {} });
       continue;
     }
 
@@ -267,6 +293,9 @@ function finalizeProposalCommit(
       ...summary,
       ...(item ? { memoryId: item.memoryId, coreStatus: item.coreStatus } : {}),
       ...capacity,
+      ...(item?.pinned && item.coreStatus === 'protected_core' &&
+        (proposal.memory?.pin === true || proposal.memory?.importanceTier === 'pinned')
+        ? { explanation: summary.explanation + '。已固定在核心记忆中。' } : {}),
       ...(capacity.capacityStatus ? {
         explanation: `${summary.explanation}。已记录到历史库，因核心名额已满且全受保护尚未入核。`,
       } : {}),

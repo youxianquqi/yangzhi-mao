@@ -264,3 +264,284 @@ test('stale host recall projects retired evidence without writing the ledger or 
   assert.doesNotMatch(JSON.stringify(history), /蓝玻璃盒/);
   assert.deepEqual(after, before);
 });
+
+test('sourceMessage deduplicates foreground/background writes while preserving next-day confirmations and multi-commitment turns', async (t) => {
+  const { facade, core, scope, branchId } = await openFixture(t);
+  const state = () => readLedger(facade, branchId);
+  const sentence = '我答应周六去码头买咖啡，也答应周日去修旧相机';
+  const msgDay1 = { host: 'codex', sessionId: 'sess-1', messageId: 'msg-10' };
+
+  // 1) Foreground & background process the same host message with different requestIds, sources, topics, and occurredAt.
+  const fg = requireAccepted(await core.propose(proposalInput(scope, 'fg-req-1', sentence, {
+    source: 'mcp:claude',
+    sourceMessage: msgDay1,
+    proposals: [{ ...proposal('commitment', '我答应周六去码头买咖啡'), topic: '码头' }],
+  })));
+  const bg = requireAccepted(await core.propose(proposalInput(scope, 'bg-req-2', sentence, {
+    source: 'mcp:digest',
+    sourceMessage: msgDay1,
+    occurredAt: 99,
+    proposals: [{ ...proposal('commitment', '我答应周六去码头买咖啡'), topic: '咖啡' }],
+  })));
+  assert.equal(bg.anchorId, fg.anchorId);
+  assert.deepEqual(bg.experienceIds, fg.experienceIds);
+  assert.equal(bg.affectedSummary[0].memoryId, fg.affectedSummary[0].memoryId);
+  assert.equal(state().coreCount, 1);
+
+  // 2) Second independent commitment from the same message still gets its own core item.
+  const second = requireAccepted(await core.propose(proposalInput(scope, 'bg-req-3', sentence, {
+    source: 'mcp:digest',
+    sourceMessage: msgDay1,
+    proposals: [proposal('commitment', '也答应周日去修旧相机')],
+  })));
+  assert.equal(second.anchorId, fg.anchorId);
+  assert.notEqual(second.affectedSummary[0].memoryId, fg.affectedSummary[0].memoryId);
+  assert.equal(state().coreCount, 2);
+
+  // 3) Next-day repeat confirmation with a new sourceMessage preserves a second distinct provenance source.
+  const msgDay2 = { host: 'codex', sessionId: 'sess-2', messageId: 'msg-01' };
+  const repeat = requireAccepted(await core.propose(proposalInput(scope, 'day2-req-1', sentence, {
+    source: 'mcp:claude',
+    sourceMessage: msgDay2,
+    proposals: [proposal('commitment', '我答应周六去码头买咖啡')],
+  })));
+  assert.notEqual(repeat.anchorId, fg.anchorId);
+  assert.notEqual(repeat.experienceIds[0], fg.experienceIds[0]);
+
+  // 4) Desktop hostMid also deduplicates across different requestIds without sourceMessage.
+  const turn = await facade.chat.publishTurn({
+    ...scope, userText: '我每周五傍晚去河边跑步', assistantText: '真规律', collectionEligible: true,
+  });
+  const d1 = requireAccepted(await core.propose(proposalInput(scope, 'desk-1', '我每周五傍晚去河边跑步', {
+    source: 'desktop', hostMid: turn.userMid, hostGeneration: turn.head.generation, hostPosition: 0,
+    proposals: [proposal('record', '我每周五傍晚去河边跑步')],
+  })));
+  const d2 = requireAccepted(await core.propose(proposalInput(scope, 'desk-2', '我每周五傍晚去河边跑步', {
+    source: 'desktop', hostMid: turn.userMid, hostGeneration: turn.head.generation, hostPosition: 0,
+    proposals: [proposal('record', '我每周五傍晚去河边跑步')],
+  })));
+  assert.equal(d2.anchorId, d1.anchorId);
+  assert.deepEqual(d2.experienceIds, d1.experienceIds);
+});
+
+test('explicitly pinned item bypasses ordinary replacement delta when unprotected core items exist', async (t) => {
+  const { facade, core, scope, branchId } = await openFixture(t);
+  const state = () => readLedger(facade, branchId);
+  requireAccepted(await core.propose(proposalInput(scope, 'pin-k2', '核心容量设为两件', { capacityK: 2, proposals: [] })));
+  const b1 = requireAccepted(await core.propose(proposalInput(scope, 'b1', '请不要在凌晨发消息', {
+    proposals: [{ ...proposal('record', '请不要在凌晨发消息'), memory: { importanceTier: 'boundary' } }],
+  })));
+  const b2 = requireAccepted(await core.propose(proposalInput(scope, 'b2', '请不要提旧公司的名字', {
+    proposals: [{ ...proposal('record', '请不要提旧公司的名字'), memory: { importanceTier: 'boundary' } }],
+  })));
+  assert.equal(state().coreCount, 2);
+
+  // Even with coverageLevel=1 (lower raw score than boundary=4), pin=true must evict an unprotected item.
+  const pinned = requireAccepted(await core.propose(proposalInput(scope, 'pin-low-cov', '请记住我最喜欢白桃乌龙', {
+    proposals: [{ ...proposal('record', '请记住我最喜欢白桃乌龙'), memory: { pin: true, coverageLevel: 1 } }],
+  })));
+  assert.equal(pinned.affectedSummary[0].coreStatus, 'protected_core');
+  assert.ok([b1.affectedSummary[0].memoryId, b2.affectedSummary[0].memoryId].includes(pinned.affectedSummary[0].replacedMemoryId));
+  assert.match(pinned.affectedSummary[0].explanation, /已固定在核心记忆中/);
+  assert.equal(state().coreCount, 2);
+});
+
+test('targeted history search caps sufficiency at sufficient_approx and tight snapshot reports missingRequiredMemoryIds', async (t) => {
+  const { core, scope } = await openFixture(t);
+  const ferry = requireAccepted(await core.propose(proposalInput(scope, 'ferry', '上周日我们一起坐过轮渡', {
+    proposals: [{ ...proposal('record', '上周日我们一起坐过轮渡'), memory: { importanceTier: 'boundary' } }],
+  })));
+  const whoPaid = await core.recall({ ...scope, subject: 'cat', query: '轮渡 谁买的票' });
+  assert.equal(whoPaid.status, 'verified');
+  assert.equal(whoPaid.sufficiency, 'sufficient_approx');
+  assert.match(whoPaid.renderedContext, /仅对原文直接支持的细节作答，其余保留未知/);
+
+  const longBoundaryQuote = '请永远记住我绝对不能碰任何含花生或坚果成分的零食与饮品，哪怕只是极少量的坚果碎末也会让我立刻出现非常严重的过敏反应，每次点单或做饭前都请务必先确认配料表里完全不含坚果';
+  const longBoundary = requireAccepted(await core.propose(proposalInput(scope, 'long-boundary', longBoundaryQuote, {
+    proposals: [{ ...proposal('record', longBoundaryQuote), memory: { importanceTier: 'boundary' } }],
+  })));
+  const tightSnapshot = await core.recall({ ...scope, subject: 'cat', query: '', tokenBudget: 128 });
+  assert.equal(tightSnapshot.status, 'verified');
+  assert.equal(tightSnapshot.sufficiency, 'insufficient');
+  assert.ok(tightSnapshot.missingRequiredMemoryIds?.includes(longBoundary.affectedSummary[0].memoryId!));
+  assert.ok(ferry.affectedSummary[0].memoryId);
+});
+
+test('same sourceMessage deduplicates shorter/longer verbatim quote variants of the same commitment', async (t) => {
+  const { facade, core, scope, branchId } = await openFixture(t);
+  const state = () => readLedger(facade, branchId);
+  const sentence = '我答应周六去码头买咖啡，也答应周日去修旧相机';
+  const msg = { host: 'codex', sessionId: 'sess-var', messageId: 'msg-1' };
+
+  const first = requireAccepted(await core.propose(proposalInput(scope, 'var-1', sentence, {
+    source: 'mcp:claude',
+    sourceMessage: msg,
+    proposals: [proposal('commitment', '我答应周六去码头买咖啡')],
+  })));
+  const shorter = requireAccepted(await core.propose(proposalInput(scope, 'var-2', sentence, {
+    source: 'mcp:digest',
+    sourceMessage: msg,
+    proposals: [proposal('commitment', '周六去码头买咖啡')],
+  })));
+  assert.equal(shorter.anchorId, first.anchorId);
+  assert.deepEqual(shorter.experienceIds, first.experienceIds);
+  assert.equal(shorter.affectedSummary[0].memoryId, first.affectedSummary[0].memoryId);
+  assert.equal(state().coreCount, 1);
+
+  // Disjoint commitment in the same sentence still gets its own core item.
+  const other = requireAccepted(await core.propose(proposalInput(scope, 'var-3', sentence, {
+    source: 'mcp:digest',
+    sourceMessage: msg,
+    proposals: [proposal('commitment', '周日去修旧相机')],
+  })));
+  assert.equal(other.anchorId, first.anchorId);
+  assert.notEqual(other.affectedSummary[0].memoryId, first.affectedSummary[0].memoryId);
+  assert.equal(state().coreCount, 2);
+});
+
+test('multi-level opening snapshot delivers L0+L1+L2 by default, expands all on maxCandidates=200, and preserves mandatory name at tight calibrated budgets', async (t) => {
+  const { core, scope } = await openFixture(t);
+  const nameQuote = '以后叫我林晚就好';
+  const nameRec = requireAccepted(await core.propose(proposalInput(scope, 'tier-name', nameQuote, {
+    proposals: [{
+      ...proposal('record', nameQuote),
+      userCardFacts: [{ factKey: 'name', value: '林晚' }],
+    }],
+  })));
+
+  // Test exact boundary budget=128 across calibration factors 0.75, 1.00, 1.35: mandatory name must never be falsely dropped.
+  for (const [model, actual, estimated] of [
+    ['cal-075', 75, 100],
+    ['cal-100', 100, 100],
+    ['cal-135', 135, 100],
+  ] as const) {
+    await core.recordTokenCalibration({ provider: 'bench', model, estimatedTokens: estimated, actualTokens: actual });
+    const tight = await core.recall({
+      ...scope, subject: 'cat', query: '', tokenBudget: 128, provider: 'bench', model,
+    });
+    assert.ok(tight.totalEstimatedTokens <= 128, `exceeded 128 for ${model}`);
+    assert.ok(
+      tight.userCardFacts.some((f) => f.factKey === 'name' && f.value === '林晚'),
+      `mandatory name dropped for ${model}`,
+    );
+    assert.ok(!tight.missingRequiredMemoryIds?.includes(nameRec.affectedSummary[0].memoryId!));
+  }
+
+  // Add 30 core items with topics -> default opening delivers L0 + L1 (25 items) + L2 topic directory.
+  for (let i = 1; i <= 30; i++) {
+    const topic = `话题${String(i).padStart(2, '0')}`;
+    const quote = `关于${topic}的一段长期回忆记录`;
+    requireAccepted(await core.propose(proposalInput(scope, `l1-item-${i}`, quote, {
+      proposals: [{ ...proposal('record', quote), topic }],
+    })));
+  }
+
+  const defaultOpening = await core.recall({ ...scope, subject: 'cat', query: '' });
+  assert.equal(defaultOpening.userCardFacts[0]?.factKey, 'name');
+  assert.ok(defaultOpening.l2Topics && defaultOpening.l2Topics.length > 0);
+  assert.match(defaultOpening.renderedContext, /【其他已记话题（聊到时可查史）】/);
+
+  const expanded = await core.recall({ ...scope, subject: 'cat', query: '', maxCandidates: 200 });
+  assert.equal(expanded.l2Topics, undefined);
+  assert.ok(expanded.evidence.length >= 60);
+});
+
+test('L2 topics preserve roleCore length at budgets 128 and 166 across many topics', async (t) => {
+  const setupWithLongRole = async () => {
+    const { facade, core } = await openFixture(t);
+    const created = await facade.chat.createCharacter({
+      id: 'long-role-cat',
+      name: '雪球',
+      description: '喜欢在窗台晒太阳并仔细记录主人每天作息的白猫，'.repeat(8),
+    });
+    const scope = { characterId: created.id, threadId: created.id, partitionId: 'default' };
+    const nameQuote = '以后叫我林晚就好';
+    requireAccepted(await core.propose(proposalInput(scope, 'l2-role-name', nameQuote, {
+      proposals: [{
+        ...proposal('record', nameQuote),
+        userCardFacts: [{ factKey: 'name', value: '林晚' }],
+      }],
+    })));
+    return { core, scope };
+  };
+
+  const control = await setupWithLongRole();
+  const withL2 = await setupWithLongRole();
+  for (let i = 1; i <= 75; i++) {
+    const topic = `话题${String(i).padStart(2, '0')}`;
+    const quote = `关于${topic}的一段长期普通事项记录`;
+    requireAccepted(await withL2.core.propose(proposalInput(withL2.scope, `l2-ord-${i}`, quote, {
+      proposals: [{ ...proposal('record', quote), topic }],
+    })));
+  }
+
+  for (const budget of [128, 166] as const) {
+    const baseline = await control.core.recall({ ...control.scope, subject: 'cat', query: '', tokenBudget: budget });
+    const actual = await withL2.core.recall({ ...withL2.scope, subject: 'cat', query: '', tokenBudget: budget });
+    assert.ok(actual.totalEstimatedTokens <= budget, `exceeded budget ${budget}`);
+    assert.ok(baseline.roleCore.renderedText.length > 0, `baseline roleCore empty at ${budget}`);
+    assert.ok(
+      Array.from(actual.roleCore.renderedText).length >= Array.from(baseline.roleCore.renderedText).length,
+      `L2/ordinary items squeezed roleCore at budget ${budget}`,
+    );
+  }
+});
+
+test('finishRender fallback keeps missingRequiredMemoryIds consistent with delivered items at 1.35x and budget 128', async (t) => {
+  const { core, scope } = await openFixture(t);
+  const nameQuote = '以后叫我林晚就好';
+  const nameRec = requireAccepted(await core.propose(proposalInput(scope, 'fb-name', nameQuote, {
+    proposals: [{
+      ...proposal('record', nameQuote),
+      userCardFacts: [{ factKey: 'name', value: '林晚' }],
+    }],
+  })));
+  const boundaryQuote = '禁'.repeat(243);
+  const boundaryRec = requireAccepted(await core.propose(proposalInput(scope, 'fb-boundary', boundaryQuote, {
+    proposals: [{ ...proposal('record', boundaryQuote), memory: { importanceTier: 'boundary' } }],
+  })));
+
+  await core.recordTokenCalibration({ provider: 'bench', model: 'cal-135-fb', estimatedTokens: 100, actualTokens: 135 });
+  const recalled = await core.recall({
+    ...scope, subject: 'cat', query: '', tokenBudget: 128, provider: 'bench', model: 'cal-135-fb',
+  });
+  assert.ok(recalled.totalEstimatedTokens <= 128);
+  assert.equal(recalled.sufficiency, 'insufficient');
+  assert.deepEqual(recalled.evidence, []);
+  assert.deepEqual(recalled.userCardFacts, []);
+
+  const missingSet = new Set(recalled.missingRequiredMemoryIds ?? []);
+  const nameMemId = nameRec.affectedSummary[0].memoryId!;
+  const boundaryMemId = boundaryRec.affectedSummary[0].memoryId!;
+  assert.equal(missingSet.has(nameMemId), true);
+  assert.equal(missingSet.has(boundaryMemId), true);
+});
+
+test('ambiguous short quote matching multiple candidates under same anchor returns AMBIGUOUS_PROPOSAL', async (t) => {
+  const { facade, core, scope, branchId } = await openFixture(t);
+  const state = () => readLedger(facade, branchId);
+  const sentence = '我答应周六去码头买咖啡，也答应周六去修旧相机';
+  const msg = { host: 'codex', sessionId: 'sess-ambig', messageId: 'msg-1' };
+
+  requireAccepted(await core.propose(proposalInput(scope, 'ambig-1', sentence, {
+    source: 'mcp:claude',
+    sourceMessage: msg,
+    proposals: [proposal('commitment', '我答应周六去码头买咖啡')],
+  })));
+  requireAccepted(await core.propose(proposalInput(scope, 'ambig-2', sentence, {
+    source: 'mcp:digest',
+    sourceMessage: msg,
+    proposals: [proposal('commitment', '也答应周六去修旧相机')],
+  })));
+  assert.equal(state().coreCount, 2);
+
+  const ambiguous = await core.propose(proposalInput(scope, 'ambig-3', sentence, {
+    source: 'mcp:digest',
+    sourceMessage: msg,
+    proposals: [proposal('commitment', '周六')],
+  }));
+  assert.equal(ambiguous.accepted, false);
+  assert.equal(ambiguous.code, 'AMBIGUOUS_PROPOSAL');
+  assert.equal(ambiguous.proposalIndex, 0);
+  assert.equal(state().coreCount, 2);
+});

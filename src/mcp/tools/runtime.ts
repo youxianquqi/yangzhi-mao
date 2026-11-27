@@ -1,5 +1,5 @@
 import { GetRuntimeStatusInputSchema, GetRuntimeStatusOutputSchema } from '../schemas.ts';
-import { type RegisterDomainToolsContext, resolveClientSource } from './shared.ts';
+import { type RegisterDomainToolsContext, registerValidatedTool, resolveClientSource } from './shared.ts';
 
 /**
  * Registers runtime status inspection tools.
@@ -7,7 +7,8 @@ import { type RegisterDomainToolsContext, resolveClientSource } from './shared.t
 export function registerRuntimeTools(ctx: RegisterDomainToolsContext): void {
   const { server, facade, serverName, serverVersion, safeMode, executeTool } = ctx;
 
-  server.registerTool(
+  registerValidatedTool(
+    server,
     'get_runtime_status',
     {
       title: 'Get Runtime Status',

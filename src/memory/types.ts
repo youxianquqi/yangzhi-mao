@@ -285,6 +285,8 @@ export interface RecallResult {
   status: 'verified' | 'degraded';
   degradedReason?: DegradedReason;
   sufficiency: SufficiencyState;
+  missingRequiredMemoryIds?: string[];
+  l2Topics?: string[];
   branchId: string;
   subject: SubjectRole;
   viewpoint: number;
@@ -320,6 +322,7 @@ export interface ProposeInput {
   partitionId: string;
   source: string;
   requestId: string;
+  sourceMessage?: { host: string; sessionId: string; messageId: string };
   subject: SubjectRole;
   anchorText: string;
   proposals: readonly Proposal[] | unknown;

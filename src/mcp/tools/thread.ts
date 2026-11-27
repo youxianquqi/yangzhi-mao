@@ -4,6 +4,7 @@ import { McpToolError } from '../errors.ts';
 import { ManageThreadInputSchema, ManageThreadOutputSchema } from '../schemas.ts';
 import {
   type RegisterDomainToolsContext,
+  registerValidatedTool,
   requireWriteAuthorization,
   resolveClientSource,
   resolveThreadScope,
@@ -15,7 +16,8 @@ import {
 export function registerThreadTools(ctx: RegisterDomainToolsContext): void {
   const { server, facade, safeMode, executeTool } = ctx;
 
-  server.registerTool(
+  registerValidatedTool(
+    server,
     'manage_thread',
     {
       title: 'Manage Thread',

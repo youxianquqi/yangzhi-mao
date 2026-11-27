@@ -627,8 +627,16 @@ export function createIndexSyncService(
       } else {
         const row = db
           .prepare(
-            'SELECT id, quote, occurred_at, known_at_user, known_at_cat, host_generation, invalidated ' +
-              'FROM experiences WHERE branch_id = ? AND id = ? AND invalidated = 0',
+            'SELECT e.id, e.quote, e.occurred_at, e.known_at_user, e.known_at_cat, e.host_generation, e.invalidated ' +
+              'FROM experiences e WHERE e.branch_id = ? AND e.id = ? AND e.invalidated = 0 ' +
+              'AND (' +
+                "(e.host_mid IS NULL AND (e.long_term_scope <> 'branch' " +
+                  'OR COALESCE(e.host_generation, (SELECT synced_generation FROM branch_sync WHERE branch_id = e.branch_id), 1) ' +
+                  ">= COALESCE((SELECT indexed_generation FROM index_sync_watermark WHERE branch_id = e.branch_id AND status = 'clean'), 1))) " +
+                'OR EXISTS (SELECT 1 FROM chat_message_index m ' +
+                  'JOIN index_sync_watermark w ON w.branch_id = m.branch_id AND w.indexed_generation = m.generation ' +
+                  "WHERE m.branch_id = e.branch_id AND m.generation = e.host_generation AND m.mid = e.host_mid AND w.status = 'clean')" +
+              ')',
           )
           .get(query.branchId, candidate.rawDocId);
         if (!row) continue;

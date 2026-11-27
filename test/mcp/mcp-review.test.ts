@@ -325,3 +325,96 @@ test('recall_context returns clean renderedContext without leaking internal IDs'
     await client.shutdown();
   }
 });
+
+test('toStructuredError reports INVALID_INPUT and exact field path for invalid sourceMessage and extra anchorId', () => {
+  for (const [bad, expectedField] of [
+    [{ host: '', sessionId: 's1', messageId: 'm1' }, 'sourceMessage.host'],
+    [{ host: 'codex', sessionId: 's1', messageId: 'x'.repeat(257) }, 'sourceMessage.messageId'],
+  ] as const) {
+    const parsed = ProposeMemoryInputSchema.safeParse({
+      characterId: 'cat',
+      requestId: 'req-bad-src',
+      sourceMessage: bad,
+      anchorText: '今天下雨了',
+      proposals: [proposal('record', '今天下雨了')],
+    });
+    assert.equal(parsed.success, false);
+    const err = toStructuredError(parsed.error);
+    assert.equal(err.code, 'INVALID_INPUT');
+    assert.equal(err.field, expectedField);
+  }
+
+  const withExtraAnchor = ProposeMemoryInputSchema.safeParse({
+    characterId: 'cat',
+    requestId: 'req-extra-anchor',
+    anchorId: 'forged-anchor',
+    sourceMessage: { host: 'codex', sessionId: 's1', messageId: 'm1' },
+    anchorText: '今天下雨了',
+    proposals: [proposal('record', '今天下雨了')],
+  });
+  assert.equal(withExtraAnchor.success, false);
+  const extraErr = toStructuredError(withExtraAnchor.error);
+  assert.equal(extraErr.code, 'INVALID_INPUT');
+  assert.equal(extraErr.field, 'anchorId');
+});
+
+test('real stdio MCP tool calls return structured INVALID_INPUT with exact field while preserving tools/list JSON Schema', async (t) => {
+  const { facade, core, scope } = await openFixture(t);
+  const client = startFixtureClient({ facade, memoryCore: core, safeMode: false });
+  try {
+    await client.connect();
+    client.stdin.write(wireFrames([{ jsonrpc: '2.0', id: 200, method: 'tools/list', params: {} }]));
+    const listed = (await client.responseFor(200)).result as {
+      tools?: Array<{ name: string; inputSchema?: { properties?: Record<string, unknown> } }>;
+    } | undefined;
+    const proposeSchema = listed?.tools?.find((tool) => tool.name === 'propose_memory')?.inputSchema;
+    assert.ok(proposeSchema?.properties?.sourceMessage, 'tools/list should keep full sourceMessage JSON Schema');
+    assert.ok(proposeSchema?.properties?.anchorText, 'tools/list should keep full anchorText JSON Schema');
+
+    const cases = [
+      [
+        {
+          ...scope,
+          requestId: 'stdio-invalid-host',
+          sourceMessage: { host: '', sessionId: 's1', messageId: 'm1' },
+          anchorText: '今天下雨了',
+          proposals: [proposal('record', '今天下雨了')],
+        },
+        'sourceMessage.host',
+      ],
+      [
+        {
+          ...scope,
+          requestId: 'stdio-invalid-msgid',
+          sourceMessage: { host: 'codex', sessionId: 's1', messageId: 'x'.repeat(257) },
+          anchorText: '今天下雨了',
+          proposals: [proposal('record', '今天下雨了')],
+        },
+        'sourceMessage.messageId',
+      ],
+      [
+        {
+          ...scope,
+          requestId: 'stdio-extra-anchor',
+          anchorId: 'forged-anchor',
+          sourceMessage: { host: 'codex', sessionId: 's1', messageId: 'm1' },
+          anchorText: '今天下雨了',
+          proposals: [proposal('record', '今天下雨了')],
+        },
+        'anchorId',
+      ],
+    ] as const;
+
+    for (const [args, expectedField] of cases) {
+      const resp = await client.call('propose_memory', args);
+      assert.equal(resp.result?.isError, true, JSON.stringify(resp));
+      const err = requireToolError(resp);
+      assert.equal(err.code, 'INVALID_INPUT');
+      assert.equal(err.field, expectedField);
+      assert.deepEqual(resp.result?.structuredContent, { error: err });
+      assert.deepEqual(JSON.parse(resp.result?.content?.[0]?.text ?? 'null'), { error: err });
+    }
+  } finally {
+    await client.shutdown();
+  }
+});

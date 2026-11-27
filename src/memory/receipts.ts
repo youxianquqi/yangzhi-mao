@@ -208,6 +208,7 @@ export function hashProposalRequest(branchId: string, input: ProposeInput): stri
     capacityK: input.capacityK,
     expectedEvidenceVersion: input.expectedEvidenceVersion,
     anchorId: input.anchorId,
+    sourceMessage: input.sourceMessage,
     originKind: input.originKind,
     hostGeneration: input.hostGeneration ?? null,
     hostMid: input.hostMid ?? null,

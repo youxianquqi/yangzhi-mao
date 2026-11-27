@@ -9,7 +9,7 @@ import { createPersistenceFacade, type VisibleSearchQuery } from '../../src/pers
 import { createJsonChatStore } from '../../src/persistence/json-chat-store.ts';
 import { createLockFence } from '../../src/persistence/locks.ts';
 import { createSqliteLedgerStore } from '../../src/persistence/sqlite-ledger-store.ts';
-import { deferred, headCas, openFixture, proposalInput, requireAccepted, within, withTempDirectory } from '../regression-fixtures.ts';
+import { deferred, headCas, openFixture, proposal, proposalInput, requireAccepted, within, withTempDirectory } from '../regression-fixtures.ts';
 
 const require = createRequire(import.meta.url);
 const fsPromises = require('node:fs/promises') as { lstat: typeof lstat; readFile: typeof readFile };
@@ -181,7 +181,7 @@ test('H4 lock release retries transient owner reads and sync writes refuse symli
     await release();
     assert.equal(failures, 2);
     assert.equal(await readJsonFile(lockPath), undefined);
-    await locks.withFence({ threads: ['book'] }, async () => {});
+    await locks.withFence({ threads: ['book'] }, async () => { });
   } finally {
     fsPromises.readFile = originalRead;
     syncBuiltinESMExports();
@@ -224,5 +224,64 @@ test('H5 cold snapshots do not initialize storage and refuse a linked database p
     assert.throws(() => linked.memory.openReadSnapshot('cat:default:cat'), /Refusing symlink/);
   } finally {
     await linked.close();
+  }
+});
+
+test('index.searchVisible excludes experiences bound to edited, regenerated, truncated, or reset host messages before reconcile', async (t) => {
+  for (const kind of ['edit', 'regenerate', 'truncate', 'reset'] as const) {
+    const { facade, core, scope, branchId } = await openFixture(t);
+    const quote = `旧渡口木船票根_${kind}`;
+    const isRegenerate = kind === 'regenerate';
+    const turn = await facade.chat.publishTurn({
+      ...scope,
+      userText: isRegenerate ? '今天去渡口散步' : quote,
+      assistantText: isRegenerate ? quote : '记下了',
+      collectionEligible: true,
+    });
+    requireAccepted(await core.propose(proposalInput(scope, `idx-${kind}`, quote, {
+      source: 'desktop',
+      subject: isRegenerate ? 'cat' : 'user',
+      hostMid: isRegenerate ? turn.assistantMid : turn.userMid,
+      hostGeneration: turn.head.generation,
+      hostPosition: isRegenerate ? 1 : 0,
+      proposals: [proposal('record', quote)],
+    })));
+
+    let indep: ReturnType<typeof requireAccepted> | undefined;
+    if (kind === 'reset') {
+      const indepQuote = '跨轮次保留的木船铜铃';
+      indep = requireAccepted(await core.propose(proposalInput(scope, 'idx-reset-indep', indepQuote, {
+        longTermScope: 'character_independent',
+        proposals: [proposal('record', indepQuote)],
+      })));
+    }
+
+    assert.ok((await facade.index.searchVisible({ branchId, query: '木船票根' })).length >= 1);
+
+    if (kind === 'edit') {
+      await facade.chat.publishMutation({
+        ...scope, ...headCas(turn.head), kind: 'edit', ordinal: 0, text: '改写后的无关句子', collectionEligible: true,
+      });
+    } else if (kind === 'regenerate') {
+      await facade.chat.publishMutation({
+        ...scope, ...headCas(turn.head), kind: 'regenerate', assistantText: '重抽后的助手回复', collectionEligible: true,
+      });
+    } else if (kind === 'truncate') {
+      await facade.chat.publishMutation({ ...scope, ...headCas(turn.head), kind: 'truncate', fromOrdinal: 0 });
+    } else {
+      await facade.chat.publishMutation({ ...scope, ...headCas(turn.head), kind: 'reset' });
+    }
+
+    const beforeReconcile = await facade.index.searchVisible({ branchId, query: '木船票根' });
+    assert.deepEqual(beforeReconcile, [], `stale experience leaked in index.searchVisible before reconcile for ${kind}`);
+
+    if (indep) {
+      const indepHits = await facade.index.searchVisible({ branchId, query: '木船铜铃' });
+      assert.deepEqual(
+        new Set(indepHits.map((hit) => hit.rawDocId)),
+        new Set([indep.anchorId, ...indep.experienceIds]),
+      );
+      assert.ok(indepHits.every((hit) => hit.docKind === 'experience'));
+    }
   }
 });

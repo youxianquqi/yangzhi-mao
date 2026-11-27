@@ -184,17 +184,52 @@ export function resolveOrCreateAnchor(
     input.longTermScope ??
     (defaultOriginKind === 'mcp_independent' ? 'character_independent' : 'branch');
 
-  const anchorId = input.anchorId ??
+  const message = input.sourceMessage;
+  if (message !== undefined) {
+    if (input.anchorId !== undefined) {
+      throw new TxAbortOutcome({
+        accepted: false, code: 'INVALID_INPUT', reason: 'sourceMessage cannot be combined with anchorId.',
+        evidenceVersion: currentVersion,
+      } satisfies ProposeResult);
+    }
+    const invalidPart = (['host', 'sessionId', 'messageId'] as const).find((key) => {
+      const val = message?.[key];
+      return typeof val !== 'string' || val.length === 0 || val.length > 256 || val.trim() !== val;
+    });
+    if (!message || invalidPart) {
+      throw new TxAbortOutcome({
+        accepted: false,
+        code: 'INVALID_INPUT',
+        reason: invalidPart ? `Invalid sourceMessage.${invalidPart} coordinate.` : 'Invalid sourceMessage coordinates.',
+        evidenceVersion: currentVersion,
+      } satisfies ProposeResult);
+    }
+  }
+  const hostGeneration = input.hostMid != null || defaultScope === 'branch'
+    ? input.hostGeneration ?? head.generation
+    : input.hostGeneration ?? null;
+  // An operation may be retried under a new request ID. Its original host message stays the same.
+  const messageAnchor = message && 'hostmsg:' + sha256Hex(JSON.stringify([
+    branchId, currentAuthEpoch, message.host, message.sessionId, message.messageId,
+  ]));
+  const hostMidAnchor = !messageAnchor && input.anchorId === undefined && input.hostMid != null
+    ? 'hostmid:' + sha256Hex(JSON.stringify([
+        branchId, currentAuthEpoch, hostGeneration, input.hostMid, input.subject,
+      ]))
+    : undefined;
+  const canonicalMessageAnchor = Boolean(messageAnchor || hostMidAnchor);
+  const anchorId = messageAnchor ?? hostMidAnchor ?? input.anchorId ??
     `${defaultOriginKind === 'mcp_independent' ? 'mcp' : 'anchor'}:${sha256Hex(
       `${branchId}\0${input.source}\0${input.requestId}`,
     )}`;
   const anchorRow = db.prepare('SELECT * FROM experiences WHERE id = ?').get(anchorId);
   const existingAnchor = anchorRow ? mapExperienceRow(anchorRow) : undefined;
-  const occurredAt = input.occurredAt ?? existingAnchor?.occurredAt ?? maxTurn + 1;
-  const realTimeMs = input.realTimeMs ?? existingAnchor?.realTimeMs ?? Date.now();
-  const hostGeneration = input.hostMid != null || defaultScope === 'branch'
-    ? input.hostGeneration ?? head.generation
-    : input.hostGeneration ?? null;
+  const occurredAt = canonicalMessageAnchor && existingAnchor
+    ? existingAnchor.occurredAt
+    : (input.occurredAt ?? existingAnchor?.occurredAt ?? maxTurn + 1);
+  const realTimeMs = canonicalMessageAnchor && existingAnchor
+    ? existingAnchor.realTimeMs
+    : (input.realTimeMs ?? existingAnchor?.realTimeMs ?? Date.now());
 
   if (!isStoryTurn(occurredAt) || occurredAt < forkTurn || !isStoryTurn(realTimeMs) ||
       !isKnowledgeTurn(input.knownAtUser, occurredAt) || !isKnowledgeTurn(input.knownAtCat, occurredAt) ||
@@ -213,17 +248,20 @@ export function resolveOrCreateAnchor(
     const matchesHost = existingAnchor.hostMid === (input.hostMid ?? null) &&
       (existingAnchor.hostGeneration === hostGeneration ||
         (existingAnchor.hostGeneration === null && input.hostGeneration == null && input.hostMid == null));
+    const strictMetaMismatch = !canonicalMessageAnchor && (
+      existingAnchor.occurredAt !== occurredAt ||
+      (input.originKind !== undefined && existingAnchor.originKind !== defaultOriginKind) ||
+      (input.longTermScope !== undefined && existingAnchor.longTermScope !== defaultScope) ||
+      (input.realTimeMs !== undefined && existingAnchor.realTimeMs !== realTimeMs) ||
+      (input.knownAtUser !== undefined && existingAnchor.knownAtUser !== input.knownAtUser) ||
+      (input.knownAtCat !== undefined && existingAnchor.knownAtCat !== input.knownAtCat)
+    );
     if (existingAnchor.invalidated || existingAnchor.branchId !== branchId ||
         existingAnchor.authEpoch !== currentAuthEpoch ||
         existingAnchor.eventType !== (input.subject === 'user' ? 'user_utterance' : 'assistant_utterance') ||
         existingAnchor.quote !== input.anchorText || existingAnchor.subject !== input.subject || !matchesHost ||
-        existingAnchor.occurredAt !== occurredAt ||
         (input.hostPosition != null && existingAnchor.hostPosition !== input.hostPosition) ||
-        (input.originKind !== undefined && existingAnchor.originKind !== defaultOriginKind) ||
-        (input.longTermScope !== undefined && existingAnchor.longTermScope !== defaultScope) ||
-        (input.realTimeMs !== undefined && existingAnchor.realTimeMs !== realTimeMs) ||
-        (input.knownAtUser !== undefined && existingAnchor.knownAtUser !== input.knownAtUser) ||
-        (input.knownAtCat !== undefined && existingAnchor.knownAtCat !== input.knownAtCat)) {
+        strictMetaMismatch) {
       throw new TxAbortOutcome({
         accepted: false,
         code: 'SCOPE_VIOLATION',
@@ -407,7 +445,6 @@ export function canReusePriorExperience(
   const priorEdges = stateEdges.filter((edge) => edge.fromExpId === newExp.id);
   const expectedEdgeCount = 1 + Number(proposal.targetId !== null) + (additionalEdges?.length ?? 0);
   if (
-    prior.topic !== newExp.topic ||
     prior.longTermScope !== newExp.longTermScope ||
     prior.originKind !== newExp.originKind ||
     prior.authEpoch !== currentAuthEpoch ||
@@ -425,6 +462,76 @@ export function canReusePriorExperience(
         edge.witnessGroup === (extra.witnessGroup ?? 0),
     ),
   );
+}
+
+
+export type ReusableAnchorVariantResult =
+  | { kind: 'none' }
+  | { kind: 'unique'; experience: Experience }
+  | { kind: 'ambiguous'; candidates: Experience[] };
+
+/**
+ * Reuses a unique existing derived experience under the same canonical anchor when
+ * foreground/background extract a shorter or longer verbatim span of the same matter.
+ * When multiple existing candidates match by containment under the same anchor, flags ambiguity
+ * instead of silently creating a duplicate core item.
+ */
+export function findReusableAnchorVariant(
+  anchorId: string,
+  newExp: Experience,
+  visibleExperiences: readonly Experience[],
+  stateEdges: readonly ExperienceEdge[],
+  proposal: VerifiedProposal,
+  additionalEdges: ProposeInput['additionalEdges'],
+  currentAuthEpoch: number,
+): ReusableAnchorVariantResult {
+  if (proposal.action === 'link' || proposal.action === 'govern') return { kind: 'none' };
+  const expectedEdgeCount = 1 + Number(proposal.targetId !== null) + (additionalEdges?.length ?? 0);
+  const candidates = visibleExperiences.filter((exp) => {
+    if (exp.invalidated || exp.id === newExp.id) return false;
+    if (
+      exp.branchId !== newExp.branchId ||
+      exp.subject !== newExp.subject ||
+      exp.eventType !== newExp.eventType ||
+      exp.longTermScope !== newExp.longTermScope ||
+      exp.originKind !== newExp.originKind ||
+      exp.authEpoch !== currentAuthEpoch
+    ) {
+      return false;
+    }
+    if (!exp.quote.includes(newExp.quote) && !newExp.quote.includes(exp.quote)) {
+      return false;
+    }
+    const edges = stateEdges.filter((edge) => edge.fromExpId === exp.id);
+    if (edges.length !== expectedEdgeCount) return false;
+    const hasAnchor = edges.some(
+      (edge) =>
+        edge.toExpId === anchorId &&
+        edge.edgeClass === 'hard_proof' &&
+        edge.relationKind === 'provenance',
+    );
+    if (!hasAnchor) return false;
+    if (proposal.targetId !== null) {
+      const hasTarget = edges.some((edge) => edge.toExpId === proposal.targetId);
+      if (!hasTarget) return false;
+    }
+    if (additionalEdges?.length) {
+      const extraMatch = additionalEdges.every((extra) =>
+        edges.some(
+          (edge) =>
+            edge.toExpId === extra.toExpId &&
+            edge.edgeClass === extra.edgeClass &&
+            edge.relationKind === extra.relationKind &&
+            edge.witnessGroup === (extra.witnessGroup ?? 0),
+        ),
+      );
+      if (!extraMatch) return false;
+    }
+    return true;
+  });
+  if (candidates.length === 1) return { kind: 'unique', experience: candidates[0] };
+  if (candidates.length > 1) return { kind: 'ambiguous', candidates };
+  return { kind: 'none' };
 }
 
 export function insertProposalEdges(

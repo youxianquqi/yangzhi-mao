@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ProposeMemoryOutputSchema, RecallContextOutputSchema } from '../../src/mcp/schemas.ts';
 import { createPersistenceFacade, type PersistenceFacade } from '../../src/persistence/facade.ts';
-import { proposal, withTempDirectory, within } from '../regression-fixtures.ts';
+import { openFixture, proposal, withTempDirectory, within } from '../regression-fixtures.ts';
 import { handshakeFrames, requireToolResult, startFixtureClient, toolFrame, wireFrames, type RpcResponse } from './mcp-fixtures.ts';
 
 const serverPath = fileURLToPath(new URL('../../src/mcp/server.ts', import.meta.url));
@@ -133,6 +133,37 @@ test('MCP receipts and history distinguish a cancelled agreement from a correcti
     const oldViewpoint = await recall('松园踩点', 3);
     assert.match(oldViewpoint.renderedContext, /待兑现约定.*松园踩点/);
     assert.doesNotMatch(JSON.stringify(oldViewpoint), /从未答应|当时未答应|说松园踩点的可能性/);
+  } finally {
+    await client.shutdown();
+  }
+});
+
+test('MCP recall_context defaults to cat viewpoint and hides user-only records unless subject is user', async (t) => {
+  const { facade, core, scope } = await openFixture(t);
+  const client = startFixtureClient({ facade, memoryCore: core, safeMode: false });
+  try {
+    await client.connect();
+    const secret = '这是只有用户自己知道的秘密便签';
+    requireToolResult(await client.call('propose_memory', {
+      ...scope,
+      requestId: 'mcp-secret-1',
+      sourceMessage: { host: 'codex', sessionId: 's-1', messageId: 'm-1' },
+      knownAtCat: null,
+      anchorText: secret,
+      proposals: [proposal('record', secret)],
+    }));
+
+    const defaultOpening = RecallContextOutputSchema.parse(
+      requireToolResult(await client.call('recall_context', { characterId: scope.characterId, query: '' })),
+    );
+    assert.equal(defaultOpening.subject, 'cat');
+    assert.doesNotMatch(defaultOpening.renderedContext, /秘密便签/);
+
+    const userAudit = RecallContextOutputSchema.parse(
+      requireToolResult(await client.call('recall_context', { characterId: scope.characterId, subject: 'user', query: '' })),
+    );
+    assert.equal(userAudit.subject, 'user');
+    assert.match(userAudit.renderedContext, /秘密便签/);
   } finally {
     await client.shutdown();
   }

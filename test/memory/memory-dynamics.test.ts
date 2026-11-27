@@ -110,16 +110,24 @@ test('time decay, protected weight, and reinforce affect low-budget recall ranki
 
   const query = '书签';
   const full = await core.recall({ ...scope, subject: 'user', query });
-  const roleTokens = full.roleCore.estimatedTokens;
   const protectedIdx = full.evidence.findIndex((item) => item.experience.id === protectedOld.experienceIds[0]);
   const decayedIdx = full.evidence.findIndex((item) => item.experience.id === decayedBranch.experienceIds[0]);
   assert.ok(protectedIdx >= 0 && decayedIdx > protectedIdx, 'Protected record should outrank decayed unprotected record');
 
-  const firstClosureTokens = full.evidence
-    .filter((item) => item.experience.id === protectedOld.experienceIds[0] || item.experience.id === protectedOld.anchorId)
-    .reduce((sum, item) => sum + item.estimatedTokens, 0);
-
-  const tightBudget = roleTokens + firstClosureTokens + 2;
+  const singleClosureEvidence = full.evidence.filter(
+    (item) => item.experience.id === protectedOld.experienceIds[0] || item.experience.id === protectedOld.anchorId,
+  );
+  const singleClosureRendered = renderRecallContext({
+    status: 'verified',
+    snapshot: false,
+    sufficiency: 'sufficient_approx',
+    roleCore: { ...full.roleCore, renderedText: '', estimatedTokens: 0 },
+    recentMessages: [],
+    evidence: singleClosureEvidence,
+    userCardFacts: [],
+    emotionSummary: [],
+  });
+  const tightBudget = estimateTokens(singleClosureRendered) + 2;
   const tight = await core.recall({ ...scope, subject: 'user', query, tokenBudget: tightBudget });
   assert.ok(tight.evidence.some((item) => item.experience.id === protectedOld.experienceIds[0]));
   assert.ok(!tight.evidence.some((item) => item.experience.id === decayedBranch.experienceIds[0]));

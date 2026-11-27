@@ -13,6 +13,7 @@ import {
 import {
   createCharacterFenced,
   type RegisterDomainToolsContext,
+  registerValidatedTool,
   requireWriteAuthorization,
   toCharacterSummary,
   toThreadSummary,
@@ -24,7 +25,8 @@ import {
 export function registerCharacterTools(ctx: RegisterDomainToolsContext): void {
   const { server, facade, safeMode, executeTool } = ctx;
 
-  server.registerTool(
+  registerValidatedTool(
+    server,
     'list_characters',
     {
       title: 'List Characters',
@@ -49,7 +51,8 @@ export function registerCharacterTools(ctx: RegisterDomainToolsContext): void {
       }),
   );
 
-  server.registerTool(
+  registerValidatedTool(
+    server,
     'get_character',
     {
       title: 'Get Character',
@@ -83,7 +86,8 @@ export function registerCharacterTools(ctx: RegisterDomainToolsContext): void {
       }),
   );
 
-  server.registerTool(
+  registerValidatedTool(
+    server,
     'create_character',
     {
       title: 'Create Character',
@@ -114,7 +118,8 @@ export function registerCharacterTools(ctx: RegisterDomainToolsContext): void {
       }, reqCtx.mcpReq.signal),
   );
 
-  server.registerTool(
+  registerValidatedTool(
+    server,
     'import_character_card',
     {
       title: 'Import Character Card',

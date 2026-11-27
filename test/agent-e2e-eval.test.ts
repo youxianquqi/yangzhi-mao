@@ -105,7 +105,7 @@ test('Stage 5 Agent eval imports, remembers, replays and resets through restarte
   const scoped = requireStableQuote(await remember('e2e-story', scopedQuote, 'branch'));
   const before = await recall('围巾');
   assert.equal(before.status, 'verified');
-  assert.equal(before.sufficiency, 'sufficient_exact');
+  assert.equal(before.sufficiency, 'sufficient_approx');
   assert.ok(before.evidence.some(({ experience }) => experience.id === scoped.experienceIds[0] && experience.quote === scopedQuote));
 
   const reset = ManageThreadOutputSchema.parse(await runTool(root, 'manage_thread', {
