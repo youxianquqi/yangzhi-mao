@@ -249,6 +249,8 @@ export interface FenceScope {
   membership?: string;
   threads?: readonly string[];
   auth?: boolean;
+  /** Background work must not queue behind an active authorization fence. */
+  tryAuth?: boolean;
 }
 
 export interface MessagePage {
@@ -565,6 +567,9 @@ export interface PersistenceFacade {
   // 5. Cross-store consistency coordinator
   coordinator: ConsistencyCoordinator;
 
+  /** Explicit idle maintenance; never invoked by recall or an MCP tool. */
+  maintainIdle(branchId: string, cursor?: IdleMaintenanceCursor): Promise<IdleMaintenanceResult>;
+
   // 6. Lifecycle cleanup
   close(): Promise<void>;
 }
@@ -574,4 +579,15 @@ export interface CreatePersistenceFacadeOptions {
   activeWindowLimit?: number;
   shardSize?: number;
   maxReadRetries?: number;
+  safeMode?: boolean;
 }
+
+export interface IdleMaintenanceCursor {
+  chat: number | null;
+  substring: number | null;
+  experience: number | null;
+}
+
+export type IdleMaintenanceResult =
+  | { status: 'busy' | 'uninitialized' | 'safe_mode' }
+  | { status: 'ok'; checkpoint: 'busy' | 'truncated'; removed: number; next?: IdleMaintenanceCursor };

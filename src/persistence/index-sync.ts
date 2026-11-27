@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { sha256Hex } from './atomic-json.ts';
+import { rebuildRecallSubstringIndex } from './recall-substring-index.ts';
 import { normalizePartitionId } from './json-chat-store.ts';
 import type {
   CommittedMutationPayload,
@@ -460,6 +461,7 @@ export function createIndexSyncService(
         insertSearchDocument(db, branchId, 'experience', expId, gen, occurredAt, quote);
       }
 
+      rebuildRecallSubstringIndex(db, branchId);
       upsertWatermarkInDb(
         db,
         branchId,

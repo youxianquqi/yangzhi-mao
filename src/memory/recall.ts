@@ -12,9 +12,11 @@ import {
 } from './recall-render.ts';
 import {
   computeMissingRequiredMemoryIds,
+  loadSnapshotLedgerPage,
   loadVisibleLedgerState,
   selectHistoryRecall,
   selectSnapshotRecall,
+  type RecallTiming,
 } from './recall-select.ts';
 import type {
   AssembledRoleCore,
@@ -37,6 +39,9 @@ export { estimateTokens, renderRecallContext, type RenderRecallContextInput };
 export async function recallContext(
   facade: PersistenceFacade,
   query: RecallQuery,
+  /** Internal differential oracle; not exposed through MCP. */
+  strategy: 'auto' | 'full' = 'auto',
+  timing?: RecallTiming,
 ): Promise<RecallResult> {
   query.signal?.throwIfAborted();
   const character = await facade.chat.getCharacter(query.characterId);
@@ -80,13 +85,9 @@ export async function recallContext(
               estimatedTokens: Math.ceil(roleCore.estimatedTokens * calibrationFactor),
             };
 
-      const visibleState = loadVisibleLedgerState(
-        db,
-        ctx.branchId,
-        ctx.head.generation,
-        ctx.subject,
-        ctx.viewpoint ?? Number.MAX_SAFE_INTEGER,
-      );
+      const ledgerArgs = [db, ctx.branchId, ctx.head.generation, ctx.subject, ctx.viewpoint, timing] as const;
+      const page = snapshot && strategy === 'auto' ? loadSnapshotLedgerPage(...ledgerArgs) : undefined;
+      const visibleState = page === undefined ? loadVisibleLedgerState(...ledgerArgs) : page;
 
       if (!visibleState) {
         const empty = {
@@ -125,8 +126,12 @@ export async function recallContext(
         activeMessages: ctx.activeMessages,
         visibleState,
         countTokens,
+        useLocalHistory: strategy === 'auto',
+        timing,
       };
+      const selectStart = timing && performance.now();
       const selected = snapshot ? selectSnapshotRecall(selectParams) : selectHistoryRecall(selectParams);
+      if (selectStart !== undefined) timing?.('selection', performance.now() - selectStart);
       const assembly = {
         status: 'verified' as const,
         snapshot,
@@ -139,7 +144,9 @@ export async function recallContext(
         emotionSummary: selected.emotionSummary,
         l2Topics: selected.l2Topics,
       };
+      const renderStart = timing && performance.now();
       const finished = finishRender(assembly, tokenBudget, countTokens);
+      if (renderStart !== undefined) timing?.('render', performance.now() - renderStart);
       const missingRequiredMemoryIds = computeMissingRequiredMemoryIds(
         selected.requiredMemories,
         finished.evidence,

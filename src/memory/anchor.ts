@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { sha256Hex } from '../persistence/atomic-json.ts';
+import { indexRecallSubstring } from '../persistence/recall-substring-index.ts';
 import { extractSearchBigrams } from '../persistence/facade.ts';
 import type { HostHead } from '../persistence/types.ts';
 import { mapBranchRow, mapEdgeRow, mapExperienceRow, TxAbortOutcome } from './receipts.ts';
@@ -135,6 +136,7 @@ export function insertExperienceRow(db: DatabaseSync, exp: Experience): void {
   for (const gram of extractSearchBigrams(exp.quote)) {
     insertGram.run(exp.branchId, gram, 'experience', exp.id, generation, exp.occurredAt);
   }
+  indexRecallSubstring(db, exp.id, exp.branchId, exp.quote, exp.topic);
 }
 
 function insertEdgeRow(db: DatabaseSync, edge: ExperienceEdge): void {

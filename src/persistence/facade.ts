@@ -1,11 +1,15 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { createConsistencyCoordinator } from './coordinator.ts';
+import { assertRegularOrMissing } from './atomic-json.ts';
+import { runIdleMaintenanceSlice } from './idle-maintenance.ts';
 import { createIndexSyncService, parseBranchId } from './index-sync.ts';
 import { createJsonChatStore } from './json-chat-store.ts';
 import { createLockFence } from './locks.ts';
 import { createSqliteLedgerStore } from './sqlite-ledger-store.ts';
 import {
   type CreatePersistenceFacadeOptions,
+  type IdleMaintenanceCursor,
+  type IdleMaintenanceResult,
   type PersistenceFacade,
   type PublishMutationInput,
   type PublishMutationResult,
@@ -35,6 +39,34 @@ export function createPersistenceFacade(options: CreatePersistenceFacadeOptions)
   const coordinator = createConsistencyCoordinator(chatStore, ledgerStore, indexSync, locks, {
     maxReadRetries: options.maxReadRetries,
   });
+  let idleWork: Promise<IdleMaintenanceResult> | undefined;
+  let closing = false;
+
+  async function maintainIdle(
+    branchId: string,
+    cursor: IdleMaintenanceCursor = { chat: 0, substring: 0, experience: 0 },
+  ): Promise<IdleMaintenanceResult> {
+    if (options.safeMode || process.env.SAFE_MODE === '1') return { status: 'safe_mode' };
+    if (closing) throw persistenceError('DATABASE_CLOSED', 'SQLite ledger store has been closed.');
+    if (idleWork) return { status: 'busy' };
+    const { characterId, threadId } = parseBranchId(branchId);
+    if (!Object.values(cursor).every((value) => value === null || (Number.isSafeInteger(value) && value >= 0))) {
+      throw persistenceError('INVALID_INPUT', 'Invalid idle maintenance cursor.');
+    }
+    idleWork = (async () => {
+      if (!(await assertRegularOrMissing(ledgerStore.dbPath))) return { status: 'uninitialized' };
+      const { storeInstanceId } = await chatStore.readInstanceMeta();
+      return runIdleMaintenanceSlice({
+        dbPath: ledgerStore.dbPath, dataDir, characterId, threadId, branchId, storeInstanceId, cursor,
+        before: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+      });
+    })();
+    try {
+      return await idleWork;
+    } finally {
+      idleWork = undefined;
+    }
+  }
 
   async function runInThreadFence<T>(threadId: string, fn: () => Promise<T>): Promise<T> {
     if (locks.isThreadHeldInContext(threadId)) {
@@ -166,6 +198,11 @@ export function createPersistenceFacade(options: CreatePersistenceFacadeOptions)
       rebuildBranchIndex: (branchId) => indexSync.rebuildBranchIndex(branchId),
     },
     coordinator,
-    close: () => ledgerStore.close(),
+    maintainIdle,
+    close: () => {
+      closing = true;
+      const ledgerClose = ledgerStore.close();
+      return idleWork ? Promise.all([ledgerClose, idleWork.catch(() => {})]).then(() => {}) : ledgerClose;
+    },
   };
 }

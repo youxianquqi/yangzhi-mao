@@ -132,9 +132,10 @@ PRAGMA user_version = 1;
 ```
 
 - **写事务**：一律使用 `BEGIN IMMEDIATE ... COMMIT`（绝不在事务内调用远端 LLM 或长时间 I/O）。
-- **读事务**：`readBoth()` 内使用 `BEGIN DEFERRED` + 首次 `SELECT` 固定一致读水位 $v$，读完后二次核对宿主 `H0 === H1`。
+- **读事务**：`readBoth()` 内使用 `BEGIN DEFERRED` + 首次 `SELECT` 固定一致读水位 $v$，读完后二次核对宿主 `H0 === H1`（详见第 6 节）。
+- **底层可见检索**：`index.searchVisible` 与主召回共用宿主消息存活判定（校验 `chat_message_index` 与 `clean` 水位及分支世代），因此聊天编辑、重抽、截断或重置后即便尚未显式对账，也不会命中已退役的旧经历；`character_independent` 独立长期记忆在分区重置后仍保留可查。
 
-### 3.2 权威账本与派生视图建表 SQL（12 张核心表）
+### 3.2 权威账本与派生视图建表 SQL（12 张核心表，含 3 张核心容量表与 4 张可重建索引表共 19 张逻辑表）
 
 ```sql
 -- ============================================================
@@ -401,6 +402,10 @@ CREATE TABLE index_sync_watermark (
 
 **视点安全纪律**：`chat_search_fts` 与 `search_bigrams` 仅作为初筛召回加速，所有候选命中后必须立即回表执行 `branch_id`、祖先分叉上限、主体知情时点（`known_at_user` / `known_at_cat`）与 `invalidated = 0` 硬过滤；BM25 / IDF 统计不得跨视点泄漏未来信息。
 
+**查史子串候选（v1 可选扩展）**：`recall_substring_fts` 是独立、区分大小写的 trigram 派生索引，包含经过 JavaScript NFKC + 小写转换的经历原话和主题（字符间隔符支持单个汉字）；不参与原 FTS 权重。`recall_substring_dirty(exp_id)` 记录未完成独立索引的经历，写入/更新触发器与权威存储同事务维护；候选总是并集 dirty ID，之后用权威字段做精确子串比较。`store_meta.recall_substring_schema` 记录格式和 Unicode/ICU 版本。旧 v1 只读召回不安装扩展：首次显式写事务幂等安装并由 `experiences` 回填，`rebuildBranchIndex` 可逐分区重建。不改 `user_version`，不修改权威行或收据。
+
+**空闲维护**：`maintainIdle` 每次至多查看各索引/经历表 128 行；只移除已失效且失效提交早于 30 天的经历索引项，不删除原文、提交或收据。不登记新的证据版本。调用方使用续扫游标或从头开始周期性扫；忙时不等待 SQLite，不在锁内重试。
+
 ---
 
 ## 五、统一 Persistence Facade 接口契约
@@ -482,8 +487,8 @@ export interface ConsistencyCoordinator {
 3. 开启 SQLite 一致读事务并固定水位 $v$，校验 `store_meta.store_instance_id === H0.storeInstanceId`。
 4. 在固定快照上执行 `evaluate(ctx)`。
 5. 复采样 `H1 = readHead(...)`：
-   - 若 `H0 === H1` 且 `authEpoch` 未撤销，返回已核对结果。
-   - 若 `H0 !== H1`，有界重试（最多 3 次）；重试耗尽则降级——**仅返回独立已证且仍获授权的 MCP 事实，或返回显式缺据/重试状态**。
+   - 若 `H0 === H1` 且 `authEpoch` 未撤销，返回 `{ status: 'verified', ... }`。
+   - 若 `H0 !== H1` 或水印滞后，有界重试（默认最多 3 次）；重试耗尽或授权/实例失配时返回降级结果 `{ status: 'degraded', reason, independentOnly: true, value: null }`（上层 `recallContext` 据此返回 `status: 'degraded'`、`sufficiency: 'insufficient'` 与仅含 `roleCore` 的降级提示文本）。
 
 ### 6.2 索引增量更新策略（正常热路径）
 

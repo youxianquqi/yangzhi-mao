@@ -57,6 +57,19 @@ export function loadMemoryItemsForBranches(db: DatabaseSync, branchIds: string[]
     JOIN experiences e ON e.id = v.exp_id
     WHERE e.branch_id IN (${placeholders}) AND e.invalidated = 0
   `).all(...branchIds);
+  return mapVisibleMemories(rows);
+}
+
+export function loadMemoryItemsForExperiences(db: DatabaseSync, ids: ReadonlySet<string>): Map<string, VisibleMemory> {
+  if (!ids.size) return new Map();
+  return mapVisibleMemories(db.prepare(`
+    SELECT i.*, v.exp_id, v.correction_kind FROM json_each(?) ids
+    CROSS JOIN memory_item_experiences v ON v.exp_id = ids.value
+    CROSS JOIN memory_items i ON i.memory_id = v.memory_id
+  `).all(JSON.stringify([...ids])));
+}
+
+function mapVisibleMemories(rows: Record<string, unknown>[]): Map<string, VisibleMemory> {
   return new Map(rows.map((row) => [String(row.exp_id), {
     ...mapMemory(row),
     ...(row.correction_kind ? { correctionKind: row.correction_kind as CorrectionKind } : {}),

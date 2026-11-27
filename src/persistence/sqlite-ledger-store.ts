@@ -8,6 +8,7 @@ import {
   ensurePrivateDirSync,
 } from './atomic-json.ts';
 import type { JsonChatStore } from './json-chat-store.ts';
+import { rebuildRecallSubstringIndex, recallSubstringIndexReady } from './recall-substring-index.ts';
 import {
   type BranchSyncRecord,
   type CommitLedgerResult,
@@ -404,7 +405,11 @@ export function createSqliteLedgerStore(
     return enqueueWrite(async () => {
       const conn = await ensureOpen();
       assertOpenAllowed();
-      return executeSyncTransaction(conn, 'BEGIN IMMEDIATE', fn);
+      return executeSyncTransaction(conn, 'BEGIN IMMEDIATE', (txDb) => {
+        // Optional derived schema is installed only by an explicit write, never by recall.
+        if (process.env.SAFE_MODE !== '1' && !recallSubstringIndexReady(txDb)) rebuildRecallSubstringIndex(txDb);
+        return fn(txDb);
+      });
     });
   }
 

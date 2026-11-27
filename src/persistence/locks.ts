@@ -351,7 +351,7 @@ export function createLockFence(dataDir: string): LockFence {
         acquired.push(await acquireThread(threadKey, 0));
       }
       if (wantAuth) {
-        acquired.push(await acquireAuth(AUTH_DEFAULT_RETRY_MS));
+        acquired.push(await acquireAuth(scope.tryAuth ? 0 : AUTH_DEFAULT_RETRY_MS));
       }
       result = await contextStorage.run(nextState, fn);
     } catch (err) {

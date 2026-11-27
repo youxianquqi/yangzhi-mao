@@ -1,7 +1,8 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { findRecallSubstringCandidates } from '../persistence/recall-substring-index.ts';
 import { extractQuerySearchTerms } from '../persistence/search-tokens.ts';
 import type { StoredMessage } from '../persistence/types.ts';
-import { isCoreMemory, loadMemoryItemsForBranches } from './core-capacity.ts';
+import { isCoreMemory, loadMemoryItemsForBranches, loadMemoryItemsForExperiences } from './core-capacity.ts';
 import { loadVisibleEmotionSummary } from './emotions.ts';
 import { loadVisibleUserCardFacts, mapBranchRow, mapEdgeRow, mapExperienceRow } from './ledger-ops.ts';
 import {
@@ -13,7 +14,7 @@ import {
   renderMessageLine,
   renderRecallContext,
 } from './recall-render.ts';
-import { computeEffectiveActivation, loadVisibleRetentionStates } from './retention.ts';
+import { computeEffectiveActivation, loadRetentionStatesForExperiences, loadVisibleRetentionStates } from './retention.ts';
 import type {
   AssembledRoleCore,
   BranchLineageLimit,
@@ -59,6 +60,8 @@ interface SearchMatches {
   chatHits: Map<string, { branchId: string; mid: string; origins: Set<'fts' | 'bigram' | 'substring'>; score: number }>;
 }
 
+export type RecallTiming = (stage: 'ledgerRead' | 'projection' | 'exactSubstring' | 'selection' | 'render', ms: number) => void;
+
 function runSnapshotSearch(
   db: DatabaseSync,
   lineageBranchIds: readonly string[],
@@ -66,6 +69,8 @@ function runSnapshotSearch(
   activeMessages: readonly StoredMessage[],
   rawQuery: string,
   activeBranchId: string,
+  useSubstringIndex: boolean,
+  timing?: RecallTiming,
 ): SearchMatches {
   const expHits = new Map<string, { origins: Set<RecallMatchOrigin>; score: number }>();
   const chatHits: SearchMatches['chatHits'] = new Map();
@@ -131,6 +136,7 @@ function runSnapshotSearch(
         if (!isFtsSyntaxError(error)) {
           throw error;
         }
+        useSubstringIndex = false;
       }
     }
   }
@@ -159,8 +165,20 @@ function runSnapshotSearch(
     }
   }
 
-  // 3. Exact substring verification & fallback over visible experiences and active messages
+  // 3. Verify exact substrings on a complete candidate superset. Keep ledger
+  // iteration order because score ties and insertion order reach the renderer.
+  const substringStart = timing && performance.now();
+  let substringCandidates: Set<string> | undefined;
+  if (useSubstringIndex) {
+    try {
+      substringCandidates = findRecallSubstringCandidates(db, lineageBranchIds, substrings);
+    } catch (error) {
+      if (!isFtsSyntaxError(error)) throw error;
+    }
+  }
+  const foldedQuery = trimmed.toLowerCase();
   for (const exp of visibleExps) {
+    if (substringCandidates && !substringCandidates.has(exp.id)) continue;
     const foldedQuote = exp.quote.normalize('NFKC').toLowerCase();
     const foldedTopic = exp.topic ? exp.topic.normalize('NFKC').toLowerCase() : '';
     let matchedCount = 0;
@@ -170,7 +188,7 @@ function runSnapshotSearch(
       }
     }
     if (matchedCount > 0) {
-      const exactBonus = foldedQuote.includes(trimmed.toLowerCase()) ? 4 : matchedCount;
+      const exactBonus = foldedQuote.includes(foldedQuery) ? 4 : matchedCount;
       recordExpHit(exp.id, 'substring', exactBonus);
     }
   }
@@ -184,11 +202,12 @@ function runSnapshotSearch(
       }
     }
     if (matchedCount > 0) {
-      const exactBonus = foldedText.includes(trimmed.toLowerCase()) ? 4 : matchedCount;
+      const exactBonus = foldedText.includes(foldedQuery) ? 4 : matchedCount;
       recordChatHit(activeBranchId, msg.mid, 'substring', exactBonus);
     }
   }
 
+  if (substringStart !== undefined) timing?.('exactSubstring', performance.now() - substringStart);
   return { expHits, chatHits };
 }
 
@@ -242,6 +261,169 @@ export interface VisibleLedgerState {
   proofs: Map<string, readonly string[]>;
   stateMap: Map<string, EffectiveExperienceState>;
   embargoedAnchors: Set<string>;
+  maxVisibleTurn?: number;
+}
+
+const EXPERIENCE_COLUMNS = `id, branch_id, origin_kind, source_actor, subject, event_type, quote, topic, target_status,
+  host_generation, host_mid, host_position, occurred_at, known_at_user, known_at_cat, real_time_ms,
+  auth_epoch, long_term_scope, created_version, invalidated, invalidated_version, invalidated_reason`;
+
+function activeExperienceCondition(known: 'known_at_user' | 'known_at_cat'): string {
+  return `invalidated = 0 AND ${known} IS NOT NULL AND ${known} >= occurred_at
+    AND (host_mid IS NULL OR EXISTS (SELECT 1 FROM chat_message_index m
+      JOIN index_sync_watermark w ON w.branch_id = m.branch_id AND w.indexed_generation = m.generation
+      WHERE m.branch_id = experiences.branch_id AND m.generation = experiences.host_generation
+        AND m.mid = experiences.host_mid AND w.status = 'clean'))`;
+}
+
+function projectLedger(
+  lineageLimits: Map<string, BranchLineageLimit>,
+  visibleExps: Experience[],
+  lineageEdges: ExperienceEdge[],
+): VisibleLedgerState {
+  const visibleMap = new Map(visibleExps.map((exp) => [exp.id, exp]));
+  const visibleIds = new Set(visibleMap.keys());
+  const visibleEdges = lineageEdges.filter((edge) => visibleIds.has(edge.fromExpId));
+  const { proofs, states: stateMap } = projectVisibleExperienceStates(visibleExps, visibleEdges);
+  const embargoedAnchors = new Set(
+    lineageEdges
+      .filter(
+        (edge) =>
+          edge.edgeClass === 'hard_proof' &&
+          edge.relationKind === 'provenance' &&
+          !proofs.has(edge.fromExpId) &&
+          visibleIds.has(edge.toExpId) &&
+          ['user_utterance', 'assistant_utterance'].includes(visibleMap.get(edge.toExpId)!.eventType),
+      )
+      .map((edge) => edge.toExpId),
+  );
+  return {
+    lineageLimits, lineageBranchIds: [...lineageLimits.keys()], visibleExps, visibleMap, visibleIds,
+    visibleEdges, proofs, stateMap, embargoedAnchors,
+  };
+}
+
+const MAX_SNAPSHOT_CLOSURE = 4096;
+
+/** A bounded read-only page of the opening graph. Undefined means use the full ledger. */
+export function loadSnapshotLedgerPage(
+  db: DatabaseSync,
+  branchId: string,
+  headGeneration: number,
+  subject: SubjectRole,
+  viewpointCutoff: number = Number.MAX_SAFE_INTEGER,
+  timing?: RecallTiming,
+): VisibleLedgerState | null | undefined {
+  const readStart = timing && performance.now();
+  const branches = db.prepare(`
+    WITH RECURSIVE ancestors(id) AS (
+      VALUES (?) UNION SELECT b.parent_branch_id FROM ancestors a JOIN branches b ON b.branch_id = a.id
+      WHERE b.parent_branch_id IS NOT NULL
+    )
+    SELECT b.* FROM ancestors a JOIN branches b ON b.branch_id = a.id
+  `).all(branchId).map(mapBranchRow);
+  const limits = buildBranchLineageLimits(branches, branchId, viewpointCutoff);
+  if (limits.size === 0) return null;
+  // One parameter set serves both the closure and its visibility predicates.
+  const known = subject === 'user' ? 'known_at_user' : 'known_at_cat';
+  const scope = [...limits.values()].flatMap((l) => [l.branchId, l.from, l.to]);
+  const rows = db.prepare(`
+    WITH RECURSIVE
+      scope(branch_id, lo, hi) AS (VALUES ${[...limits].map(() => '(?, ?, ?)').join(', ')}),
+      visible AS NOT MATERIALIZED (
+        SELECT experiences.* FROM experiences
+        JOIN scope s ON s.branch_id = experiences.branch_id
+        LEFT JOIN index_sync_watermark g ON g.branch_id = s.branch_id AND g.status = 'clean'
+        WHERE ${activeExperienceCondition(known)}
+          AND occurred_at BETWEEN s.lo AND s.hi AND ${known} <= s.hi
+          AND (long_term_scope <> 'branch' OR host_generation IS NULL OR
+            coalesce(CASE WHEN s.branch_id = ? THEN ? ELSE g.indexed_generation END, host_generation) = host_generation)
+      ),
+      seeds(id) AS (
+        SELECT v.id FROM memory_items i
+        CROSS JOIN memory_item_experiences m ON m.memory_id = i.memory_id
+        CROSS JOIN visible v ON v.id = m.exp_id
+        WHERE i.user_id = 'local' AND i.core_status IN ('core', 'protected_core') AND i.suppress_in_snapshot = 0
+        UNION
+        SELECT v.id FROM scope s CROSS JOIN user_card_facts f ON f.branch_id = s.branch_id
+        CROSS JOIN visible v ON v.id = f.source_exp_id
+        WHERE f.invalidated = 0 AND f.occurred_at BETWEEN s.lo AND s.hi
+      ),
+      needed(id) AS (
+        SELECT id FROM seeds
+        UNION
+        SELECT v.id FROM needed n
+        CROSS JOIN experience_edges e ON e.from_exp_id = n.id AND e.edge_class IN ('hard_proof', 'effect')
+        CROSS JOIN visible v ON v.id = e.to_exp_id
+        UNION
+        SELECT v.id FROM needed n
+        CROSS JOIN experience_edges e ON e.to_exp_id = n.id AND
+          (e.edge_class = 'effect' OR (e.edge_class = 'hard_proof' AND e.relation_kind = 'provenance'))
+        CROSS JOIN visible v ON v.id = e.from_exp_id
+        LIMIT ${MAX_SNAPSHOT_CLOSURE + 1}
+      )
+    SELECT experiences.* FROM needed n CROSS JOIN experiences ON experiences.id = n.id
+  `).all(...scope, branchId, headGeneration);
+  if (rows.length > MAX_SNAPSHOT_CLOSURE) return undefined;
+  const visibleExps = rows.map(mapExperienceRow);
+  const ids = new Set(visibleExps.map((exp) => exp.id));
+  const edgeRows = db.prepare(`
+    SELECT e.*, 0 AS duplicate FROM json_each(?) n CROSS JOIN experience_edges e ON e.from_exp_id = n.value
+    WHERE e.edge_class IN ('hard_proof', 'effect')
+    UNION ALL
+    SELECT e.*, 1 AS duplicate FROM json_each(?) n
+    CROSS JOIN experience_edges e ON e.to_exp_id = n.value AND e.edge_class = 'hard_proof' AND e.relation_kind = 'provenance'
+    CROSS JOIN experiences src ON src.id = e.from_exp_id
+    WHERE src.invalidated = 0 AND src.branch_id IN (${[...limits].map(() => '?').join(', ')})
+  `).all(
+    JSON.stringify([...ids]),
+    JSON.stringify(visibleExps.filter((exp) => exp.eventType === 'user_utterance' || exp.eventType === 'assistant_utterance')
+      .map((exp) => exp.id)),
+    ...limits.keys(),
+  );
+  const hardSources = new Set<string>();
+  const effectSources = new Set<string>();
+  const effectTargets = new Set<string>();
+  const edges: ExperienceEdge[] = [];
+  for (const row of edgeRows) {
+    const edge = mapEdgeRow(row);
+    const sourceVisible = ids.has(edge.fromExpId);
+    // Reverse provenance is appended only for invisible sources; visible ones are already in the first arm.
+    if (sourceVisible && row.duplicate === 1) continue;
+    if (sourceVisible) {
+      // The v1 projection exposes witness/source list order, inherited from SQL iteration.
+      // Chains are order-independent; defer joins/alternate witnesses to the unmodified baseline.
+      const sources = edge.edgeClass === 'hard_proof' ? hardSources : effectSources;
+      if (sources.has(edge.fromExpId)) return undefined;
+      sources.add(edge.fromExpId);
+      if (edge.edgeClass === 'effect' && ids.has(edge.toExpId)) {
+        if (effectTargets.has(edge.toExpId)) return undefined;
+        effectTargets.add(edge.toExpId);
+      }
+    }
+    edges.push(edge);
+  }
+
+  // Archived/background rows can set the public viewpoint and drive emotion decay even when
+  // they have no edge into the core page. Seek the last visible row in each lineage interval.
+  const lastVisible = db.prepare(`
+    SELECT occurred_at FROM experiences WHERE branch_id = ? AND occurred_at BETWEEN ? AND ?
+      AND ${activeExperienceCondition(known)} AND ${known} <= ?
+      AND (long_term_scope <> 'branch' OR host_generation IS NULL OR coalesce(?, host_generation) = host_generation)
+    ORDER BY occurred_at DESC LIMIT 1
+  `);
+  const indexedGeneration = db.prepare("SELECT indexed_generation FROM index_sync_watermark WHERE branch_id = ? AND status = 'clean'");
+  let maxVisibleTurn = 0;
+  for (const l of limits.values()) {
+    const gen = l.branchId === branchId ? headGeneration : indexedGeneration.get(l.branchId)?.indexed_generation;
+    const row = lastVisible.get(l.branchId, l.from, l.to, l.to, gen ?? null);
+    maxVisibleTurn = Math.max(maxVisibleTurn, Number(row?.occurred_at ?? 0));
+  }
+  if (readStart !== undefined) timing?.('ledgerRead', performance.now() - readStart);
+  const graphStart = timing && performance.now();
+  const page = projectLedger(limits, visibleExps, edges);
+  if (graphStart !== undefined) timing?.('projection', performance.now() - graphStart);
+  return { ...page, maxVisibleTurn };
 }
 
 export function loadVisibleLedgerState(
@@ -250,7 +432,9 @@ export function loadVisibleLedgerState(
   headGeneration: number,
   subject: SubjectRole,
   viewpointCutoff: number = Number.MAX_SAFE_INTEGER,
+  timing?: RecallTiming,
 ): VisibleLedgerState | null {
+  const readStart = timing && performance.now();
   const branchRows = db
     .prepare(
       'SELECT branch_id, character_id, partition_id, thread_id, parent_branch_id, fork_story_turn, hidden, created_at ' +
@@ -279,15 +463,9 @@ export function loadVisibleLedgerState(
   ]);
   const expRows = db
     .prepare(
-      `SELECT id, branch_id, origin_kind, source_actor, subject, event_type, quote, topic, target_status, ` +
-        `host_generation, host_mid, host_position, occurred_at, known_at_user, known_at_cat, real_time_ms, ` +
-        `auth_epoch, long_term_scope, created_version, invalidated, invalidated_version, invalidated_reason ` +
+      `SELECT ${EXPERIENCE_COLUMNS} ` +
         `FROM experiences ` +
-        `WHERE invalidated = 0 AND ${knownColumn} IS NOT NULL AND ${knownColumn} >= occurred_at ` +
-        `AND (host_mid IS NULL OR EXISTS (SELECT 1 FROM chat_message_index m
-          JOIN index_sync_watermark w ON w.branch_id = m.branch_id AND w.indexed_generation = m.generation
-          WHERE m.branch_id = experiences.branch_id AND m.generation = experiences.host_generation
-            AND m.mid = experiences.host_mid AND w.status = 'clean')) ` +
+        `WHERE ${activeExperienceCondition(knownColumn)} ` +
         `AND (${branchVisibilityClauses})`,
     )
     .all(...branchVisibilityParams);
@@ -303,8 +481,6 @@ export function loadVisibleLedgerState(
   );
   activeGenerationByBranch.set(branchId, headGeneration);
   const visibleExps = filterVisibleExperiences(allExps, lineageLimits, subject, activeGenerationByBranch);
-  const visibleMap = new Map(visibleExps.map((exp) => [exp.id, exp]));
-  const visibleIds = new Set(visibleMap.keys());
 
   const edgeRows = db
     .prepare(
@@ -314,33 +490,11 @@ export function loadVisibleLedgerState(
         `WHERE src.branch_id IN (${placeholders}) AND src.invalidated = 0`,
     )
     .all(...lineageBranchIds);
-  const lineageEdges = edgeRows.map((row) => mapEdgeRow(row));
-  const visibleEdges = lineageEdges.filter((edge) => visibleIds.has(edge.fromExpId));
-  const { proofs, states: stateMap } = projectVisibleExperienceStates(visibleExps, visibleEdges);
-  const embargoedAnchors = new Set(
-    lineageEdges
-      .filter(
-        (edge) =>
-          edge.edgeClass === 'hard_proof' &&
-          edge.relationKind === 'provenance' &&
-          !proofs.has(edge.fromExpId) &&
-          visibleIds.has(edge.toExpId) &&
-          ['user_utterance', 'assistant_utterance'].includes(visibleMap.get(edge.toExpId)!.eventType),
-      )
-      .map((edge) => edge.toExpId),
-  );
-
-  return {
-    lineageLimits,
-    lineageBranchIds,
-    visibleExps,
-    visibleMap,
-    visibleIds,
-    visibleEdges,
-    proofs,
-    stateMap,
-    embargoedAnchors,
-  };
+  if (readStart !== undefined) timing?.('ledgerRead', performance.now() - readStart);
+  const graphStart = timing && performance.now();
+  const state = projectLedger(lineageLimits, visibleExps, edgeRows.map(mapEdgeRow));
+  if (graphStart !== undefined) timing?.('projection', performance.now() - graphStart);
+  return state;
 }
 
 /**
@@ -497,6 +651,8 @@ export interface SelectRecallParams {
   activeMessages: readonly StoredMessage[];
   visibleState: VisibleLedgerState;
   countTokens: (text: string) => number;
+  useLocalHistory?: boolean;
+  timing?: RecallTiming;
 }
 
 /**
@@ -520,7 +676,9 @@ export function selectSnapshotRecall(params: SelectRecallParams): RecallSelectio
   } = params;
   const { lineageLimits, lineageBranchIds, visibleExps, visibleMap, visibleIds, visibleEdges, proofs, stateMap, embargoedAnchors } =
     visibleState;
-  const memories = loadMemoryItemsForBranches(db, lineageBranchIds);
+  const memories = visibleState.maxVisibleTurn === undefined
+    ? loadMemoryItemsForBranches(db, lineageBranchIds)
+    : loadMemoryItemsForExperiences(db, visibleIds);
   const isSnapshotItem = (id: string): boolean => {
     const item = memories.get(id);
     return item !== undefined && isCoreMemory(item.coreStatus) && !item.suppressInSnapshot;
@@ -742,7 +900,7 @@ export function selectSnapshotRecall(params: SelectRecallParams): RecallSelectio
   }
 
   // Tier 4: Recent emotion summary (optional, respects roleCore reserve).
-  const maxVisibleTurn = visibleExps.reduce((max, exp) => Math.max(max, exp.occurredAt), 0);
+  const maxVisibleTurn = visibleState.maxVisibleTurn ?? visibleExps.reduce((max, exp) => Math.max(max, exp.occurredAt), 0);
   const referenceTurn = viewpoint ?? maxVisibleTurn;
   const nowMs = Date.now();
   const emotionIds = new Set([...selectedIds].filter((id) => isSnapshotItem(id)));
@@ -868,7 +1026,8 @@ export function selectHistoryRecall(params: SelectRecallParams): RecallSelection
   } = params;
   const { lineageLimits, lineageBranchIds, visibleExps, visibleMap, visibleIds, visibleEdges, proofs, stateMap, embargoedAnchors } =
     visibleState;
-  const memories = loadMemoryItemsForBranches(db, lineageBranchIds);
+  const local = params.useLocalHistory ?? true;
+  const memories = local ? undefined : loadMemoryItemsForBranches(db, lineageBranchIds);
   const { effects, sourceAnchorById } = buildEdgeMaps(visibleEdges, visibleIds);
   const evidenceIdentity = (exp: Experience): string =>
     exp.hostMid !== null && exp.hostGeneration !== null
@@ -898,6 +1057,8 @@ export function selectHistoryRecall(params: SelectRecallParams): RecallSelection
     activeMessages,
     rawQuery,
     branchId,
+    local,
+    params.timing,
   );
 
   const matchedCardFacts = loadVisibleUserCardFacts(db, lineageLimits, stateMap).filter((fact) => {
@@ -909,7 +1070,10 @@ export function selectHistoryRecall(params: SelectRecallParams): RecallSelection
   const maxVisibleTurn = visibleExps.reduce((max, exp) => Math.max(max, exp.occurredAt), 0);
   const referenceTurn = viewpoint ?? maxVisibleTurn;
   const nowMs = Date.now();
-  const retentionMap = loadVisibleRetentionStates(db, lineageBranchIds);
+  const seedIds = [...new Set([...expHits.keys(), ...matchedCardFacts.map((fact) => fact.sourceExpId)])];
+  const retentionMap = local
+    ? loadRetentionStatesForExperiences(db, lineageBranchIds, seedIds)
+    : loadVisibleRetentionStates(db, lineageBranchIds);
   const seedRankScore = (id: string): number => {
     const base = expHits.get(id)?.score ?? 0;
     const exp = visibleMap.get(id);
@@ -917,9 +1081,12 @@ export function selectHistoryRecall(params: SelectRecallParams): RecallSelection
     const retention = retentionMap.get(exp.id);
     return base + computeEffectiveActivation(exp, retention, referenceTurn, nowMs) + (retention?.protected ? 0.5 : 0);
   };
-  const seedIds = [...new Set([...expHits.keys(), ...matchedCardFacts.map((fact) => fact.sourceExpId)])].sort(
-    (a, b) => seedRankScore(b) - seedRankScore(a),
-  );
+  if (local) {
+    const ranks = new Map(seedIds.map((id) => [id, seedRankScore(id)]));
+    seedIds.sort((a, b) => ranks.get(b)! - ranks.get(a)!);
+  } else {
+    seedIds.sort((a, b) => seedRankScore(b) - seedRankScore(a));
+  }
 
   const budget = createRenderBudgetTracker(tokenBudget, false, countTokens);
   let quoteCoverage = new Map<string, string[]>();
@@ -941,11 +1108,12 @@ export function selectHistoryRecall(params: SelectRecallParams): RecallSelection
       missingRequired = true;
       continue;
     }
+    const closureMemories = memories ?? loadMemoryItemsForExperiences(db, new Set(added));
     const pendingCoverage = new Map(quoteCoverage);
     const items = added.map((id): RecallEvidenceItem => {
       const original = visibleMap.get(id)!;
       const experience = embargoedAnchors.has(id) ? { ...original, quote: '', topic: null } : original;
-      const memory = memories.get(id);
+      const memory = closureMemories.get(id);
       const effectiveStatus = stateMap.get(id)!.status;
       const hit = expHits.get(id);
       const matchedBy: RecallMatchOrigin[] = hit ? [...hit.origins] : ['state_edge'];

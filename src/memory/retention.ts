@@ -114,8 +114,7 @@ export function loadVisibleRetentionStates(
   db: DatabaseSync,
   branchIds: readonly string[],
 ): Map<string, RetentionStateRecord> {
-  const result = new Map<string, RetentionStateRecord>();
-  if (branchIds.length === 0) return result;
+  if (branchIds.length === 0) return new Map();
   const placeholders = branchIds.map(() => '?').join(', ');
   const rows = db
     .prepare(
@@ -127,6 +126,23 @@ export function loadVisibleRetentionStates(
     )
     .all(...branchIds);
 
+  return mapRetentionStates(rows);
+}
+
+export function loadRetentionStatesForExperiences(
+  db: DatabaseSync, branchIds: readonly string[], ids: readonly string[],
+): Map<string, RetentionStateRecord> {
+  if (!ids.length) return new Map();
+  return mapRetentionStates(db.prepare(`
+    SELECT r.* FROM json_each(?) ids
+    CROSS JOIN retention_state r ON r.exp_id = ids.value
+    CROSS JOIN experiences e ON e.id = r.exp_id
+    WHERE e.invalidated = 0 AND r.branch_id IN (${branchIds.map(() => '?').join(', ')})
+  `).all(JSON.stringify(ids), ...branchIds));
+}
+
+function mapRetentionStates(rows: Record<string, unknown>[]): Map<string, RetentionStateRecord> {
+  const result = new Map<string, RetentionStateRecord>();
   for (const row of rows) {
     const record: RetentionStateRecord = {
       expId: String(row.exp_id),

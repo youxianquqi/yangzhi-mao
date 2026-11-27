@@ -155,7 +155,8 @@ export function startStdioMcpServer(
 ): RunningStdioMcpServer {
   const dataDir = resolveDataDirFromEnvOrArgs(options.dataDir);
   const ownsFacade = options.facade === undefined;
-  const facade = options.facade ?? createPersistenceFacade({ dataDir });
+  const safeMode = options.safeMode ?? process.env.SAFE_MODE === '1';
+  const facade = options.facade ?? createPersistenceFacade({ dataDir, safeMode });
   const memoryCore = options.memoryCore ?? createMemoryCore(facade);
   const tracker = createInFlightTracker();
   const shutdownController = new AbortController();
@@ -164,7 +165,6 @@ export function startStdioMcpServer(
   const stdout = options.stdout ?? (process.stdout as unknown as Writable);
   const stderr = options.stderr ?? (process.stderr as unknown as Writable);
   const drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
-  const safeMode = options.safeMode ?? process.env.SAFE_MODE === '1';
   const registerSignals = options.registerSignals ?? true;
 
   function logDiagnostic(level: 'info' | 'warn' | 'error', message: string): void {
