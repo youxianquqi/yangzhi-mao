@@ -25,6 +25,7 @@ export const DEFAULT_OVERLAP_BYTES = 4096;
 export const DEFAULT_LOOKBACK_BYTES = 8192;
 export const DEFAULT_MAX_LOOKBACK_BYTES = 256 * 1024;
 export const DEFAULT_MAX_DELTA_BYTES = 16 * 1024 * 1024;
+export const DEFAULT_MAX_FILES_PER_RUN = 5;
 const TOKEN_SCAN_CHUNK_BYTES = 64 * 1024;
 const TOKEN_SCAN_TAIL_BYTES = 256;
 
@@ -126,23 +127,23 @@ function countNewlineBytes(buf: Buffer): number {
   return count;
 }
 
-async function assertRegularFileOrMissing(filePath: string): Promise<boolean> {
+async function statRegularFileOrMissing(filePath: string): Promise<{ size: number; mtimeMs: number } | null> {
   try {
     const stat = await retryOnTransientFsError(() => lstat(filePath));
     if (stat.isSymbolicLink() || !stat.isFile()) {
       throw persistenceError('STORAGE_ERROR', `Refusing symlink or non-regular file: ${filePath}`);
     }
-    return true;
+    return { size: stat.size, mtimeMs: stat.mtimeMs };
   } catch (cause) {
-    if (isErrnoException(cause) && cause.code === 'ENOENT') return false;
+    if (isErrnoException(cause) && cause.code === 'ENOENT') return null;
     if (cause instanceof Error && cause.name === 'PersistenceError') throw cause;
     throw persistenceError('STORAGE_ERROR', `Failed to stat host log file: ${filePath}`, cause);
   }
 }
 
 async function openRegularFileOrMissing(filePath: string): Promise<FileHandle | null> {
-  const exists = await assertRegularFileOrMissing(filePath);
-  if (!exists) return null;
+  const stat = await statRegularFileOrMissing(filePath);
+  if (!stat) return null;
   try {
     return await retryOnTransientFsError(() => open(filePath, 'r'));
   } catch (cause) {
@@ -564,6 +565,37 @@ export async function pollWatchedFile(options: PollWatchedFileOptions): Promise<
     };
   }
 
+  // Fast stat check before opening/reading tracked files when metadata and offset show zero change.
+  const preStat = await statRegularFileOrMissing(normalizedPath);
+  if (!preStat) {
+    const archived = archiveMissingWatchEntry(options.state, normalizedPath, nowMs)!;
+    return { action: 'removed_missing', filePath: normalizedPath, archived };
+  }
+  if (
+    preStat.size === existing.lastSize &&
+    preStat.mtimeMs === existing.lastMtimeMs &&
+    existing.byteOffset >= preStat.size
+  ) {
+    return {
+      action: 'unchanged',
+      filePath: normalizedPath,
+      entry: existing,
+      window: {
+        status: 'unchanged',
+        filePath: normalizedPath,
+        byteOffset: existing.byteOffset,
+        fileSize: preStat.size,
+        mtimeMs: preStat.mtimeMs,
+        windowStartOffset: existing.byteOffset,
+        overlapContext: '',
+        deltaChunk: '',
+        nextByteOffset: existing.byteOffset,
+        hasTrailingPartialLine: false,
+        canExpandLookback: existing.byteOffset > 0,
+      },
+    };
+  }
+
   const window = await readSlidingWindow({
     filePath: normalizedPath,
     byteOffset: existing.byteOffset,
@@ -615,7 +647,14 @@ export async function pollWatchedFile(options: PollWatchedFileOptions): Promise<
   }
 
   if (window.deltaChunk.length === 0) {
-    return { action: 'partial_only', filePath: normalizedPath, entry: existing, window };
+    options.state.files[normalizedPath] = {
+      ...existing,
+      lastSize: window.fileSize,
+      lastMtimeMs: window.mtimeMs,
+      updatedAt: new Date(nowMs).toISOString(),
+    };
+    options.state.updatedAt = new Date(nowMs).toISOString();
+    return { action: 'partial_only', filePath: normalizedPath, entry: options.state.files[normalizedPath], window };
   }
 
   if (existing.status === 'pending') {
@@ -637,18 +676,21 @@ export interface PollHostWatchBatchOptions {
   registry: SessionWatchRegistry | readonly SessionWatchRegistryEntry[];
   overlapBytes?: number;
   maxDeltaBytes?: number;
+  maxFilesPerRun?: number;
   nowMs?: number;
   maxAgeMs?: number;
+  onFileProcessed?: (outcome: PollWatchedFileResult) => Promise<void> | void;
 }
 
 export interface PollHostWatchBatchResult {
   results: PollWatchedFileResult[];
   errors: BatchScanError[];
+  remainingCount: number;
 }
 
 /**
- * Polls all tracked watch entries and candidate host log files without letting a deleted
- * or unreadable file abort the rest of the batch.
+ * Polls tracked watch entries and candidate host log files without letting a deleted
+ * or unreadable file abort the rest of the batch, capping active reads per run.
  */
 export async function pollHostWatchBatch(
   options: PollHostWatchBatchOptions,
@@ -661,12 +703,64 @@ export async function pollHostWatchBatch(
     if (candidate.trim()) uniquePaths.add(normalizeWatchPath(candidate));
   }
 
+  const maxFilesPerRun = options.maxFilesPerRun ?? Infinity;
   const results: PollWatchedFileResult[] = [];
   const errors: BatchScanError[] = [];
+  let activeProcessed = 0;
+  let remainingCount = 0;
 
   for (const filePath of uniquePaths) {
+    const existing = getWatchEntry(options.state, filePath);
+    if (existing && (existing.status === 'ignored' || existing.status === 'rejected')) {
+      results.push({ action: 'skip_ignored', filePath, entry: existing });
+      continue;
+    }
+
+    if (existing) {
+      try {
+        const preStat = await statRegularFileOrMissing(filePath);
+        if (
+          preStat &&
+          preStat.size === existing.lastSize &&
+          preStat.mtimeMs === existing.lastMtimeMs &&
+          existing.byteOffset >= preStat.size
+        ) {
+          results.push({
+            action: 'unchanged',
+            filePath,
+            entry: existing,
+            window: {
+              status: 'unchanged',
+              filePath,
+              byteOffset: existing.byteOffset,
+              fileSize: preStat.size,
+              mtimeMs: preStat.mtimeMs,
+              windowStartOffset: existing.byteOffset,
+              overlapContext: '',
+              deltaChunk: '',
+              nextByteOffset: existing.byteOffset,
+              hasTrailingPartialLine: false,
+              canExpandLookback: existing.byteOffset > 0,
+            },
+          });
+          continue;
+        }
+      } catch (cause) {
+        errors.push({
+          filePath,
+          message: cause instanceof Error ? cause.message : String(cause),
+        });
+        continue;
+      }
+    }
+
+    if (activeProcessed >= maxFilesPerRun) {
+      remainingCount++;
+      continue;
+    }
+
+    activeProcessed++;
     try {
-      const existing = getWatchEntry(options.state, filePath);
       const outcome = await pollWatchedFile({
         filePath,
         host: existing?.host ?? options.host,
@@ -678,6 +772,7 @@ export async function pollHostWatchBatch(
         maxAgeMs: options.maxAgeMs,
       });
       results.push(outcome);
+      await options.onFileProcessed?.(outcome);
     } catch (cause) {
       errors.push({
         filePath,
@@ -686,5 +781,5 @@ export async function pollHostWatchBatch(
     }
   }
 
-  return { results, errors };
+  return { results, errors, remainingCount };
 }

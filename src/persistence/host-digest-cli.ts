@@ -6,6 +6,7 @@ import { isErrnoException } from './atomic-json.ts';
 import {
   DEFAULT_LOOKBACK_BYTES,
   DEFAULT_MAX_DELTA_BYTES,
+  DEFAULT_MAX_FILES_PER_RUN,
   DEFAULT_MAX_LOOKBACK_BYTES,
   DEFAULT_OVERLAP_BYTES,
   expandWindowLookback,
@@ -13,8 +14,16 @@ import {
   type PollWatchedFileResult,
 } from './host-digest-window.ts';
 import {
+  DEFAULT_BASELINE_SKIPPED_CAP,
+  DEFAULT_COLD_START_WINDOW_MS,
+  DEFAULT_TOKEN_CLOCK_TOLERANCE_MS,
+  HOST_DIGEST_CURSOR_FILENAME,
   advanceWatchCursor,
+  bindSessionWatchTokens,
   confirmPendingWatch,
+  getUnboundRegistryEntries,
+  hostWatchStateExists,
+  matchSessionWatchTokens,
   readHostWatchState,
   readSessionWatchRegistry,
   rejectOrIgnoreWatch,
@@ -25,11 +34,17 @@ const DEFAULT_LOG_EXTENSIONS = new Set(['.jsonl', '.log', '.json']);
 const MAX_DISCOVERY_FILES = 500;
 const MAX_DISCOVERY_DEPTH = 6;
 
-export async function collectCandidateLogFiles(
+export interface CandidateLogFileStat {
+  filePath: string;
+  size: number;
+  mtimeMs: number;
+}
+
+export async function collectCandidateLogFileStats(
   roots: readonly string[],
   maxFiles = MAX_DISCOVERY_FILES,
-): Promise<string[]> {
-  const results: string[] = [];
+): Promise<CandidateLogFileStat[]> {
+  const results: CandidateLogFileStat[] = [];
 
   async function walk(target: string, depth: number): Promise<void> {
     if (results.length >= maxFiles || depth > MAX_DISCOVERY_DEPTH) return;
@@ -44,7 +59,11 @@ export async function collectCandidateLogFiles(
     if (stat.isFile()) {
       const ext = extname(target).toLowerCase();
       if (!ext || DEFAULT_LOG_EXTENSIONS.has(ext)) {
-        results.push(resolve(target));
+        results.push({
+          filePath: resolve(target),
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+        });
       }
       return;
     }
@@ -64,7 +83,15 @@ export async function collectCandidateLogFiles(
       await walk(resolve(root), 0);
     }
   }
-  return results;
+  return results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+}
+
+export async function collectCandidateLogFiles(
+  roots: readonly string[],
+  maxFiles = MAX_DISCOVERY_FILES,
+): Promise<string[]> {
+  const stats = await collectCandidateLogFileStats(roots, maxFiles);
+  return stats.map((item) => item.filePath);
 }
 
 export interface HostDigestScanParams {
@@ -72,20 +99,105 @@ export interface HostDigestScanParams {
   host: string;
   files?: readonly string[];
   dirs?: readonly string[];
+  cursorFileName?: string;
   overlapBytes?: number;
   maxDeltaBytes?: number;
+  maxFilesPerRun?: number;
+  nowMs?: number;
   safeMode?: boolean;
 }
 
 export async function runHostDigestScan(params: HostDigestScanParams) {
-  const candidateFiles = [
-    ...(params.files ?? []),
-    ...(params.dirs && params.dirs.length > 0 ? await collectCandidateLogFiles(params.dirs) : []),
-  ];
+  const nowMs = params.nowMs ?? Date.now();
+  const safeMode = params.safeMode ?? process.env.SAFE_MODE === '1';
+  const cursorFileName = params.cursorFileName ?? HOST_DIGEST_CURSOR_FILENAME;
+  const maxFilesPerRun = params.maxFilesPerRun ?? DEFAULT_MAX_FILES_PER_RUN;
+
+  const isColdStart = !(await hostWatchStateExists(params.dataDir, cursorFileName));
   const [registry, state] = await Promise.all([
-    readSessionWatchRegistry(params.dataDir),
-    readHostWatchState(params.dataDir),
+    readSessionWatchRegistry(params.dataDir, { nowMs }),
+    readHostWatchState(params.dataDir, nowMs, cursorFileName),
   ]);
+  const unboundTokens = getUnboundRegistryEntries(registry, { nowMs });
+
+  let directoryScanned = false;
+  let baselineSkippedCount = 0;
+  const baselineSkippedFiles: string[] = [];
+  const candidateFiles: string[] = [];
+
+  const earliestUnboundMs =
+    unboundTokens.length > 0
+      ? Math.min(...unboundTokens.map((entry) => Date.parse(entry.issuedAt))) - DEFAULT_TOKEN_CLOCK_TOLERANCE_MS
+      : undefined;
+  const coldStartCutoffMs = nowMs - DEFAULT_COLD_START_WINDOW_MS;
+  const effectiveCutoffMs = isColdStart
+    ? earliestUnboundMs !== undefined
+      ? Math.min(coldStartCutoffMs, earliestUnboundMs)
+      : coldStartCutoffMs
+    : earliestUnboundMs;
+
+  // Zero full-directory scan: only inspect directories on cold start or when unbound tokens exist.
+  if (isColdStart || unboundTokens.length > 0) {
+    const discoveredStats: CandidateLogFileStat[] = [];
+    if (params.dirs && params.dirs.length > 0) {
+      directoryScanned = true;
+      discoveredStats.push(...(await collectCandidateLogFileStats(params.dirs)));
+    }
+    if (params.files && params.files.length > 0) {
+      for (const file of params.files) {
+        if (!file.trim()) continue;
+        const resolved = resolve(file);
+        if (discoveredStats.some((item) => item.filePath === resolved)) continue;
+        try {
+          const stat = await lstat(resolved);
+          if (!stat.isSymbolicLink() && stat.isFile()) {
+            discoveredStats.push({ filePath: resolved, size: stat.size, mtimeMs: stat.mtimeMs });
+          }
+        } catch (cause) {
+          if (!isErrnoException(cause) || cause.code !== 'ENOENT') throw cause;
+        }
+      }
+    }
+
+    for (const item of discoveredStats) {
+      if (state.files[item.filePath]) continue;
+      if (effectiveCutoffMs !== undefined && item.mtimeMs < effectiveCutoffMs) {
+        if (isColdStart) {
+          baselineSkippedCount++;
+          if (baselineSkippedFiles.length < DEFAULT_BASELINE_SKIPPED_CAP) {
+            baselineSkippedFiles.push(item.filePath);
+          }
+        }
+        continue;
+      }
+      if (unboundTokens.length > 0) {
+        candidateFiles.push(item.filePath);
+      }
+    }
+  } else if (params.files && params.files.length > 0) {
+    // Tracked explicit files still get polled via `state.files`; only include explicit files already in `state.files`.
+    for (const file of params.files) {
+      const resolved = resolve(file);
+      if (state.files[resolved]) {
+        candidateFiles.push(resolved);
+      }
+    }
+  }
+
+  if (isColdStart) {
+    state.baseline = {
+      establishedAt: new Date(nowMs).toISOString(),
+      cutoffMs: effectiveCutoffMs ?? coldStartCutoffMs,
+      skippedCount: baselineSkippedCount,
+      ...(baselineSkippedFiles.length > 0 ? { skippedFiles: baselineSkippedFiles } : {}),
+    };
+    state.updatedAt = new Date(nowMs).toISOString();
+    if (!safeMode) {
+      await saveHostWatchState(params.dataDir, state, { safeMode, nowMs, cursorFileName });
+    }
+  }
+
+  const pendingBindings: Array<{ token: string; filePath: string }> = [];
   const batch = await pollHostWatchBatch({
     host: params.host,
     candidateFiles,
@@ -93,23 +205,54 @@ export async function runHostDigestScan(params: HostDigestScanParams) {
     registry,
     overlapBytes: params.overlapBytes ?? DEFAULT_OVERLAP_BYTES,
     maxDeltaBytes: params.maxDeltaBytes ?? DEFAULT_MAX_DELTA_BYTES,
+    maxFilesPerRun,
+    nowMs,
+    onFileProcessed: async (outcome) => {
+      if (outcome.action === 'discovered_pending') {
+        pendingBindings.push({ token: outcome.entry.matchedToken, filePath: outcome.filePath });
+      } else if (
+        (outcome.action === 'pending_ready' || outcome.action === 'confirmed_ready') &&
+        unboundTokens.length > 0
+      ) {
+        const extraMatches = matchSessionWatchTokens(unboundTokens, outcome.window.deltaChunk, { nowMs });
+        for (const matched of extraMatches) {
+          pendingBindings.push({ token: matched.token, filePath: outcome.filePath });
+        }
+      }
+
+      if (
+        !safeMode &&
+        (outcome.action === 'discovered_pending' ||
+          outcome.action === 'removed_missing' ||
+          outcome.action === 'truncated_reset' ||
+          outcome.action === 'partial_only')
+      ) {
+        await saveHostWatchState(params.dataDir, state, { safeMode, nowMs, cursorFileName });
+      }
+    },
   });
 
-  const stateChanged = batch.results.some(
-    (item) =>
-      item.action === 'discovered_pending' ||
-      item.action === 'removed_missing' ||
-      item.action === 'truncated_reset',
-  );
-  if (stateChanged && !(params.safeMode ?? process.env.SAFE_MODE === '1')) {
-    await saveHostWatchState(params.dataDir, state, { safeMode: params.safeMode });
+  if (!safeMode && pendingBindings.length > 0) {
+    await bindSessionWatchTokens(params.dataDir, pendingBindings, { safeMode, nowMs });
   }
 
+  const actionableCount = batch.results.filter(
+    (r) => r.action === 'pending_ready' || r.action === 'confirmed_ready',
+  ).length;
+  const hasStateEvents = batch.results.some(
+    (r) =>
+      r.action === 'discovered_pending' ||
+      r.action === 'truncated_reset' ||
+      r.action === 'removed_missing',
+  );
+
   return {
-    status: 'ok' as const,
-    actionableCount: batch.results.filter(
-      (r) => r.action === 'pending_ready' || r.action === 'confirmed_ready',
-    ).length,
+    status: actionableCount === 0 && !hasStateEvents && batch.remainingCount === 0 ? ('noop' as const) : ('ok' as const),
+    coldStart: isColdStart,
+    directoryScanned,
+    baselineSkippedCount,
+    actionableCount,
+    remainingCount: batch.remainingCount,
     results: batch.results.map((item: PollWatchedFileResult) => item),
     errors: batch.errors,
   };
@@ -122,13 +265,17 @@ export interface HostDigestCommitParams {
   nextOffset: number;
   fileSize: number;
   mtimeMs: number;
+  cursorFileName?: string;
   reason?: string;
   expectedToken?: string;
   safeMode?: boolean;
 }
 
 export async function runHostDigestCommit(params: HostDigestCommitParams) {
-  const state = await readHostWatchState(params.dataDir);
+  const cursorFileName = params.cursorFileName ?? HOST_DIGEST_CURSOR_FILENAME;
+  const state = await readHostWatchState(params.dataDir, Date.now(), cursorFileName);
+  let matchedToken: string | undefined;
+
   if (params.decision === 'confirm') {
     const res = confirmPendingWatch(state, params.filePath, {
       expectedToken: params.expectedToken,
@@ -139,6 +286,7 @@ export async function runHostDigestCommit(params: HostDigestCommitParams) {
     if (!res.ok) {
       return { status: 'rejected' as const, reason: res.reason };
     }
+    matchedToken = res.entry.matchedToken;
   } else if (params.decision === 'ignore' || params.decision === 'reject') {
     const entry = rejectOrIgnoreWatch(state, params.filePath, {
       status: params.decision === 'ignore' ? 'ignored' : 'rejected',
@@ -150,6 +298,7 @@ export async function runHostDigestCommit(params: HostDigestCommitParams) {
     if (!entry) {
       return { status: 'not_found' as const };
     }
+    matchedToken = entry.matchedToken;
   } else {
     const entry = advanceWatchCursor(state, params.filePath, {
       byteOffset: params.nextOffset,
@@ -159,9 +308,17 @@ export async function runHostDigestCommit(params: HostDigestCommitParams) {
     if (!entry) {
       return { status: 'not_found' as const };
     }
+    matchedToken = entry.matchedToken;
   }
 
-  await saveHostWatchState(params.dataDir, state, { safeMode: params.safeMode });
+  await saveHostWatchState(params.dataDir, state, { safeMode: params.safeMode, cursorFileName });
+  if (matchedToken) {
+    await bindSessionWatchTokens(
+      params.dataDir,
+      [{ token: matchedToken, filePath: params.filePath }],
+      { safeMode: params.safeMode },
+    );
+  }
   return { status: 'ok' as const, filePath: resolve(params.filePath), decision: params.decision };
 }
 
@@ -211,8 +368,10 @@ async function runCli(argv: readonly string[]): Promise<number> {
       host,
       files,
       dirs,
+      cursorFileName: firstFlag(flags, 'cursor-file'),
       overlapBytes: intFlag(flags, 'overlap-bytes'),
       maxDeltaBytes: intFlag(flags, 'max-delta-bytes'),
+      maxFilesPerRun: intFlag(flags, 'max-files'),
     });
     process.stdout.write(JSON.stringify(output) + '\n');
     return 0;
@@ -252,6 +411,7 @@ async function runCli(argv: readonly string[]): Promise<number> {
       nextOffset,
       fileSize,
       mtimeMs,
+      cursorFileName: firstFlag(flags, 'cursor-file'),
       reason: firstFlag(flags, 'reason'),
       expectedToken: firstFlag(flags, 'expected-token'),
     });

@@ -15,8 +15,8 @@ DATA_DIR/
 ├── characters/<characterId>.json           # 角色档案 + 默认剧情线主档（wx + rename）
 ├── threads/<characterId>/<threadId>.json   # 额外剧情线主档（wx + rename）
 ├── archives/<characterId>/<threadId>/<partitionId>/<shardId>.json  # 不可变历史归档分片
-├── host-digest-cursor.json                  # 独立后台任务两阶段监听状态与字节游标（0o600 原子写）
-├── session-watch-registry.json             # recall_context 签发的 wm_<hex> 会话匹配凭证表（0o600 原子写）
+├── host-digest-cursor.json                  # 独立后台两阶段监听状态、冷启动基线与字节游标（0o600，多任务可用 host-digest-cursor-<host>.json）
+├── session-watch-registry.json             # recall_context 签发的 wm_<hex> 凭证与 boundFilePath? 登记表（0o600 原子写）
 ├── memory/
 │   ├── memory.sqlite                       # 记忆权威账本 + 聊天可重建定位/搜索索引（WAL + BEGIN IMMEDIATE）
 │   ├── memory.sqlite-wal

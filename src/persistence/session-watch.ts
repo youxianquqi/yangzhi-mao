@@ -20,6 +20,9 @@ export const SESSION_MATCH_TOKEN_PREFIX = 'wm_';
 export const DEFAULT_REGISTRY_MAX_ENTRIES = 200;
 export const DEFAULT_REGISTRY_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const DEFAULT_ARCHIVED_MISSING_CAP = 200;
+export const DEFAULT_BASELINE_SKIPPED_CAP = 500;
+export const DEFAULT_COLD_START_WINDOW_MS = 24 * 60 * 60 * 1000;
+export const DEFAULT_TOKEN_CLOCK_TOLERANCE_MS = 60_000;
 
 const TOKEN_BYTES = 16;
 const TOKEN_EXACT_PATTERN = /^wm_[0-9a-f]{24,64}$/;
@@ -34,6 +37,7 @@ export interface SessionWatchRegistryEntry {
   threadId: string;
   partitionId: string;
   issuedAt: string;
+  boundFilePath?: string;
 }
 
 export interface SessionWatchRegistry {
@@ -72,10 +76,18 @@ export interface ArchivedMissingWatchEntry {
   reason: 'file_missing';
 }
 
+export interface HostColdStartBaseline {
+  establishedAt: string;
+  cutoffMs: number;
+  skippedCount: number;
+  skippedFiles?: string[];
+}
+
 export interface HostWatchState {
   schemaVersion: 1;
   files: Record<string, HostWatchEntry>;
   archivedMissing?: ArchivedMissingWatchEntry[];
+  baseline?: HostColdStartBaseline;
   updatedAt: string;
 }
 
@@ -256,8 +268,15 @@ export function getSessionWatchRegistryPath(dataDir: string): string {
   return join(resolve(dataDir), SESSION_WATCH_REGISTRY_FILENAME);
 }
 
-export function getHostDigestCursorPath(dataDir: string): string {
-  return join(resolve(dataDir), HOST_DIGEST_CURSOR_FILENAME);
+export function getHostDigestCursorPath(
+  dataDir: string,
+  cursorFileName = HOST_DIGEST_CURSOR_FILENAME,
+): string {
+  const trimmed = cursorFileName.trim() || HOST_DIGEST_CURSOR_FILENAME;
+  if (trimmed.includes('/') || trimmed.includes('\\') || trimmed === '.' || trimmed === '..') {
+    throw persistenceError('INVALID_INPUT', 'cursorFileName must be a plain filename within dataDir.');
+  }
+  return join(resolve(dataDir), trimmed);
 }
 
 function isValidRegistryEntry(raw: unknown): raw is SessionWatchRegistryEntry {
@@ -272,7 +291,8 @@ function isValidRegistryEntry(raw: unknown): raw is SessionWatchRegistryEntry {
     typeof obj.partitionId === 'string' &&
     obj.partitionId.length > 0 &&
     typeof obj.issuedAt === 'string' &&
-    Number.isFinite(Date.parse(obj.issuedAt))
+    Number.isFinite(Date.parse(obj.issuedAt)) &&
+    (obj.boundFilePath === undefined || (typeof obj.boundFilePath === 'string' && obj.boundFilePath.length > 0))
   );
 }
 
@@ -398,6 +418,81 @@ export async function issueSessionWatchToken(
   );
 }
 
+export function getUnboundRegistryEntries(
+  registry: SessionWatchRegistry | readonly SessionWatchRegistryEntry[],
+  options: ReadRegistryOptions = {},
+): SessionWatchRegistryEntry[] {
+  const entries = Array.isArray(registry) ? registry : (registry as SessionWatchRegistry).entries;
+  const active = pruneRegistryEntries(entries, {
+    nowMs: options.nowMs ?? Date.now(),
+    maxAgeMs: options.maxAgeMs ?? DEFAULT_REGISTRY_MAX_AGE_MS,
+    maxEntries: Math.max(DEFAULT_REGISTRY_MAX_ENTRIES, entries.length || 1),
+  });
+  return active.filter((entry) => !entry.boundFilePath);
+}
+
+/**
+ * Records `boundFilePath` on matched session watch tokens in `<DATA_DIR>/session-watch-registry.json`
+ * so subsequent background runs know these tokens are already bound and do not scan directories.
+ */
+export async function bindSessionWatchTokens(
+  dataDir: string,
+  bindings: ReadonlyArray<{ token: string; filePath: string }>,
+  options: { safeMode?: boolean; nowMs?: number; maxEntries?: number; maxAgeMs?: number; signal?: AbortSignal } = {},
+): Promise<number> {
+  assertWritableInSafeMode(options.safeMode);
+  if (bindings.length === 0) return 0;
+
+  const bindingMap = new Map<string, string>();
+  for (const item of bindings) {
+    if (isValidSessionMatchToken(item.token) && item.filePath.trim()) {
+      bindingMap.set(item.token, resolve(item.filePath));
+    }
+  }
+  if (bindingMap.size === 0) return 0;
+
+  const nowMs = options.nowMs ?? Date.now();
+  const maxEntries = options.maxEntries ?? DEFAULT_REGISTRY_MAX_ENTRIES;
+  const maxAgeMs = options.maxAgeMs ?? DEFAULT_REGISTRY_MAX_AGE_MS;
+  const registryPath = getSessionWatchRegistryPath(dataDir);
+
+  return withAuxFileLock(
+    dataDir,
+    'session-watch-registry.lock',
+    async () => {
+      assertWritableInSafeMode(options.safeMode);
+      options.signal?.throwIfAborted();
+
+      const existing = await readJsonFile<unknown>(registryPath);
+      if (existing === undefined) return 0;
+      if (!existing || typeof existing !== 'object' || !Array.isArray((existing as { entries?: unknown }).entries)) {
+        throw persistenceError('STORAGE_ERROR', 'Malformed session watch registry file.');
+      }
+      const valid = (existing as { entries: unknown[] }).entries.filter(isValidRegistryEntry);
+      const active = pruneRegistryEntries(valid, { nowMs, maxEntries, maxAgeMs });
+
+      let updatedCount = 0;
+      const nextEntries = active.map((entry) => {
+        const bound = bindingMap.get(entry.token);
+        if (!bound || entry.boundFilePath === bound) return entry;
+        updatedCount++;
+        return { ...entry, boundFilePath: bound };
+      });
+
+      if (updatedCount > 0) {
+        const updated: SessionWatchRegistry = {
+          schemaVersion: 1,
+          entries: nextEntries,
+          updatedAt: new Date(nowMs).toISOString(),
+        };
+        await atomicWriteJson(registryPath, updated, { signal: options.signal, pretty: true });
+      }
+      return updatedCount;
+    },
+    options.signal,
+  );
+}
+
 /**
  * Matches registered active session watch tokens appearing verbatim in log text.
  * Returns matched registry entries in order of appearance in `text` (deduplicated by token, keeping latest occurrence order).
@@ -506,11 +601,48 @@ function isValidArchivedMissingEntry(raw: unknown): raw is ArchivedMissingWatchE
   );
 }
 
+function isValidColdStartBaseline(raw: unknown): raw is HostColdStartBaseline {
+  if (!raw || typeof raw !== 'object') return false;
+  const obj = raw as Record<string, unknown>;
+  return (
+    typeof obj.establishedAt === 'string' &&
+    typeof obj.cutoffMs === 'number' &&
+    Number.isFinite(obj.cutoffMs) &&
+    typeof obj.skippedCount === 'number' &&
+    Number.isSafeInteger(obj.skippedCount) &&
+    obj.skippedCount >= 0 &&
+    (obj.skippedFiles === undefined ||
+      (Array.isArray(obj.skippedFiles) && obj.skippedFiles.every((item) => typeof item === 'string')))
+  );
+}
+
+export async function hostWatchStateExists(
+  dataDir: string,
+  cursorFileName = HOST_DIGEST_CURSOR_FILENAME,
+): Promise<boolean> {
+  const cursorPath = getHostDigestCursorPath(dataDir, cursorFileName);
+  try {
+    const stat = await retryOnTransientFsError(() => lstat(cursorPath));
+    if (stat.isSymbolicLink() || !stat.isFile()) {
+      throw persistenceError('STORAGE_ERROR', `Refusing symlink or non-regular cursor file: ${cursorPath}`);
+    }
+    return true;
+  } catch (cause) {
+    if (isErrnoException(cause) && cause.code === 'ENOENT') return false;
+    if (cause instanceof Error && cause.name === 'PersistenceError') throw cause;
+    throw persistenceError('STORAGE_ERROR', `Failed to stat host digest cursor file: ${cursorPath}`, cause);
+  }
+}
+
 /**
- * Reads `<DATA_DIR>/host-digest-cursor.json`, tolerating missing or legacy flat cursor objects.
+ * Reads `<DATA_DIR>/host-digest-cursor.json` (or custom `cursorFileName`), tolerating missing or legacy flat cursor objects.
  */
-export async function readHostWatchState(dataDir: string, nowMs = Date.now()): Promise<HostWatchState> {
-  const cursorPath = getHostDigestCursorPath(dataDir);
+export async function readHostWatchState(
+  dataDir: string,
+  nowMs = Date.now(),
+  cursorFileName = HOST_DIGEST_CURSOR_FILENAME,
+): Promise<HostWatchState> {
+  const cursorPath = getHostDigestCursorPath(dataDir, cursorFileName);
   const raw = await readJsonFile<unknown>(cursorPath);
   if (raw === undefined) {
     return createEmptyHostWatchState(nowMs);
@@ -531,26 +663,29 @@ export async function readHostWatchState(dataDir: string, nowMs = Date.now()): P
   const archivedMissing = Array.isArray(obj.archivedMissing)
     ? obj.archivedMissing.filter(isValidArchivedMissingEntry).slice(-DEFAULT_ARCHIVED_MISSING_CAP)
     : undefined;
+  const baseline = isValidColdStartBaseline(obj.baseline) ? obj.baseline : undefined;
 
   return {
     schemaVersion: 1,
     files,
     ...(archivedMissing && archivedMissing.length > 0 ? { archivedMissing } : {}),
+    ...(baseline ? { baseline } : {}),
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date(nowMs).toISOString(),
   };
 }
 
 /**
- * Atomically saves `<DATA_DIR>/host-digest-cursor.json` with `0o600` permissions.
+ * Atomically saves `<DATA_DIR>/host-digest-cursor.json` (or custom `cursorFileName`) with `0o600` permissions.
  * Refuses writes when `SAFE_MODE=1`.
  */
 export async function saveHostWatchState(
   dataDir: string,
   state: HostWatchState,
-  options: { safeMode?: boolean; signal?: AbortSignal; nowMs?: number } = {},
+  options: { safeMode?: boolean; signal?: AbortSignal; nowMs?: number; cursorFileName?: string } = {},
 ): Promise<void> {
   assertWritableInSafeMode(options.safeMode);
-  const cursorPath = getHostDigestCursorPath(dataDir);
+  const cursorFileName = options.cursorFileName ?? HOST_DIGEST_CURSOR_FILENAME;
+  const cursorPath = getHostDigestCursorPath(dataDir, cursorFileName);
   const nowIso = new Date(options.nowMs ?? Date.now()).toISOString();
   const payload: HostWatchState = {
     schemaVersion: 1,
@@ -558,11 +693,21 @@ export async function saveHostWatchState(
     ...(state.archivedMissing && state.archivedMissing.length > 0
       ? { archivedMissing: state.archivedMissing.slice(-DEFAULT_ARCHIVED_MISSING_CAP) }
       : {}),
+    ...(state.baseline
+      ? {
+          baseline: {
+            ...state.baseline,
+            ...(state.baseline.skippedFiles
+              ? { skippedFiles: state.baseline.skippedFiles.slice(-DEFAULT_BASELINE_SKIPPED_CAP) }
+              : {}),
+          },
+        }
+      : {}),
     updatedAt: state.updatedAt || nowIso,
   };
   await withAuxFileLock(
     dataDir,
-    'host-digest-cursor.lock',
+    `${cursorFileName}.lock`,
     async () => {
       assertWritableInSafeMode(options.safeMode);
       await atomicWriteJson(cursorPath, payload, { signal: options.signal, pretty: true });

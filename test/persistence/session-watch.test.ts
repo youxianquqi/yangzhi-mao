@@ -637,3 +637,185 @@ test('host digest CLI scan and commit helpers drive full lifecycle safely', asyn
   assert.equal(scan3.actionableCount, 0);
   assert.equal(scan3.results[0]?.action, 'unchanged');
 });
+
+test('zero directory scan when no unbound tokens exist, narrow mtime window discovery, and boundFilePath tracking', async (t) => {
+  const root = await withTempDirectory(t);
+  const dataDir = join(root, 'data');
+  const logsDir = join(root, 'logs');
+  await mkdir(logsDir, { recursive: true });
+
+  const oldUntracked = join(logsDir, 'old-history.jsonl');
+  const recentMatched = join(logsDir, 'recent-chat.jsonl');
+
+  const now = Date.UTC(2026, 10, 28, 12, 0, 0);
+  // Seed initial cursor so we are in steady state (not cold start)
+  await saveHostWatchState(dataDir, createEmptyHostWatchState(now - 60_000), { safeMode: false, nowMs: now - 60_000 });
+
+  // Put an old untracked file (mtime 3 hours before token) and a recent file
+  const { utimes } = await import('node:fs/promises');
+  await writeFile(oldUntracked, jsonlLine({ role: 'user', text: '陈年编程日志' }), 'utf8');
+  await utimes(oldUntracked, new Date(now - 3 * 3600_000), new Date(now - 3 * 3600_000));
+
+  // Steady-state scan with NO unbound tokens: must NOT scan directory, returns noop
+  const steadyNoop = await runHostDigestScan({
+    dataDir,
+    host: 'antigravity',
+    dirs: [logsDir],
+    nowMs: now,
+    safeMode: false,
+  });
+  assert.equal(steadyNoop.status, 'noop');
+  assert.equal(steadyNoop.coldStart, false);
+  assert.equal(steadyNoop.directoryScanned, false);
+
+  // Issue a new unbound token at `now`
+  const tok = await issueSessionWatchToken({
+    dataDir,
+    characterId: 'lingdang',
+    threadId: 'lingdang',
+    partitionId: 'default',
+    safeMode: false,
+    nowMs: now,
+  });
+
+  // Even if oldUntracked somehow contained the token text, its mtime is outside [issuedAt - 60_000, ...]
+  await writeFile(oldUntracked, jsonlLine({ sessionMatchToken: tok.token, role: 'user', text: '旧文件伪造' }), 'utf8');
+  await utimes(oldUntracked, new Date(now - 120_000), new Date(now - 120_000));
+
+  await writeFile(
+    recentMatched,
+    jsonlLine({ sessionMatchToken: tok.token }) + jsonlLine({ role: 'user', text: '今天给铃铛买了个新铃铛' }),
+    'utf8',
+  );
+  await utimes(recentMatched, new Date(now - 10_000), new Date(now - 10_000));
+
+  // Scan WITH unbound token: narrowly scans mtime >= issuedAt - 60_000, skips oldUntracked, binds recentMatched
+  const discovery = await runHostDigestScan({
+    dataDir,
+    host: 'antigravity',
+    dirs: [logsDir],
+    nowMs: now,
+    safeMode: false,
+  });
+  assert.equal(discovery.directoryScanned, true);
+  assert.equal(discovery.results.some((r) => r.filePath === oldUntracked), false);
+  const discovered = discovery.results.find((r) => r.filePath === recentMatched);
+  assert.equal(discovered?.action, 'discovered_pending');
+
+  // Verify boundFilePath was recorded in session-watch-registry.json
+  const updatedRegistry = await readSessionWatchRegistry(dataDir, { nowMs: now });
+  assert.equal(updatedRegistry.entries[0]?.boundFilePath, recentMatched);
+
+  // Subsequent scan with NO new tokens and NO file changes: zero directory scan, immediate noop
+  const afterBound = await runHostDigestScan({
+    dataDir,
+    host: 'antigravity',
+    dirs: [logsDir],
+    nowMs: now + 5_000,
+    safeMode: false,
+  });
+  assert.equal(afterBound.directoryScanned, false);
+  assert.equal(afterBound.status, 'noop');
+  assert.equal(afterBound.results[0]?.action, 'unchanged');
+});
+
+test('cold-start 24h baseline persists immediately, caps batch at 5 files, supports custom cursor file, and honors SAFE_MODE=1', async (t) => {
+  const root = await withTempDirectory(t);
+  const dataDir = join(root, 'data');
+  const logsDir = join(root, 'logs');
+  await mkdir(logsDir, { recursive: true });
+  const { utimes } = await import('node:fs/promises');
+
+  const now = Date.UTC(2026, 10, 28, 15, 0, 0);
+  const customCursor = 'host-digest-cursor-codex.json';
+
+  // Create 2 ancient files (>24h ago) and 7 recent files (<24h ago)
+  const ancientFiles: string[] = [];
+  for (let i = 0; i < 2; i++) {
+    const p = join(logsDir, `ancient-${i}.jsonl`);
+    await writeFile(p, jsonlLine({ role: 'user', text: `很早的工程记录 ${i}` }), 'utf8');
+    await utimes(p, new Date(now - 48 * 3600_000), new Date(now - 48 * 3600_000));
+    ancientFiles.push(p);
+  }
+
+  // SAFE_MODE=1 cold start must not write cursor file
+  const safeCold = await runHostDigestScan({
+    dataDir,
+    host: 'codex',
+    dirs: [logsDir],
+    cursorFileName: customCursor,
+    nowMs: now,
+    safeMode: true,
+  });
+  assert.equal(safeCold.coldStart, true);
+  assert.equal(existsSync(getHostDigestCursorPath(dataDir, customCursor)), false);
+
+  // Issue 7 tokens and create 7 recent session files (all within last hour)
+  const recentFiles: string[] = [];
+  for (let i = 0; i < 7; i++) {
+    const tok = await issueSessionWatchToken({
+      dataDir,
+      characterId: 'cat',
+      threadId: 'cat',
+      partitionId: 'default',
+      safeMode: false,
+      nowMs: now - 1000 * (i + 1),
+    });
+    const p = join(logsDir, `recent-${i}.jsonl`);
+    await writeFile(
+      p,
+      jsonlLine({ sessionMatchToken: tok.token }) + jsonlLine({ role: 'user', text: `第 ${i} 段陪聊` }),
+      'utf8',
+    );
+    await utimes(p, new Date(now - 1000 * (i + 1)), new Date(now - 1000 * (i + 1)));
+    recentFiles.push(p);
+  }
+
+  // Run 1 (cold start): skips 2 ancient files into baseline, processes max 5 files, reports remainingCount = 2
+  const run1 = await runHostDigestScan({
+    dataDir,
+    host: 'codex',
+    dirs: [logsDir],
+    cursorFileName: customCursor,
+    nowMs: now,
+    safeMode: false,
+  });
+  assert.equal(run1.coldStart, true);
+  assert.equal(run1.baselineSkippedCount, 2);
+  assert.equal(run1.results.length, 5);
+  assert.equal(run1.remainingCount, 2);
+  assert.equal(existsSync(getHostDigestCursorPath(dataDir, customCursor)), true);
+
+  const persistedAfterRun1 = await readHostWatchState(dataDir, now, customCursor);
+  assert.equal(Object.keys(persistedAfterRun1.files).length, 5);
+  assert.equal(persistedAfterRun1.baseline?.skippedCount, 2);
+  for (const ancient of ancientFiles) {
+    assert.equal(getWatchEntry(persistedAfterRun1, ancient), undefined);
+  }
+
+  // Run 2: not cold start; processes the remaining 2 files, remainingCount = 0
+  const run2 = await runHostDigestScan({
+    dataDir,
+    host: 'codex',
+    dirs: [logsDir],
+    cursorFileName: customCursor,
+    nowMs: now + 5_000,
+    safeMode: false,
+  });
+  assert.equal(run2.coldStart, false);
+  assert.equal(run2.remainingCount, 0);
+  const persistedAfterRun2 = await readHostWatchState(dataDir, now + 5_000, customCursor);
+  assert.equal(Object.keys(persistedAfterRun2.files).length, 7);
+
+  // Run 3: all 7 bound & unchanged -> zero directory scan, immediate noop
+  const run3 = await runHostDigestScan({
+    dataDir,
+    host: 'codex',
+    dirs: [logsDir],
+    cursorFileName: customCursor,
+    nowMs: now + 10_000,
+    safeMode: false,
+  });
+  assert.equal(run3.directoryScanned, false);
+  assert.equal(run3.status, 'noop');
+});

@@ -1,6 +1,8 @@
 # 《养只猫》技术架构
 
-《养只猫》面向本机单用户提供长期陪伴记忆服务。用户在自己习惯的 AI 宿主（Claude Code、Codex、Antigravity 等）里聊天，宿主调用用户配置好的大模型并维护当前会话；记忆服务使用 **Node.js 26 LTS（`>=26.0.0`）**、TypeScript、MCP SDK v2 与 SQLite WAL，通过本机 **stdio** 暴露 8 个工具（不开放任何网络端口）。
+《养只猫》面向本机单用户提供长期陪伴记忆服务。用户在自己习惯的 AI 宿主（Claude Code、Codex、Antigravity 等）里聊天，宿主调用用户配置好的大模型并维护当前会话；记忆服务使用 **Node.js 26 LTS（`>=26.0.0`）**、TypeScript、MCP SDK v2 与 SQLite WAL，通过本机 **stdio** 入口（[server.ts](../src/mcp/server.ts)）暴露 8 个工具，**不开放任何网络端口**，所有数据均保存在本机 `DATA_DIR` 中。多个宿主只要指向同一个 `DATA_DIR` 即可共享长期记忆，各自聊天窗口内的即时对话保持独立。
+
+> **核心设计直觉**：**让 AI 宿主专心陪聊与理解语义，让本机服务专心把关事实、视点与账本。** 平时闲聊不打扰数据库，后台整理可以异步慢慢补；但只要有一条记忆要入库或改状态，就必须能追回逐字原话，并确保猫只能看到它此刻有权知道的证据。
 
 ---
 
@@ -26,12 +28,20 @@ flowchart TB
     Store --> Sqlite
 ```
 
-| 分层 | 所在路径 | 核心职责（做什么 / 不做什么） |
-| --- | --- | --- |
-| **Agent 宿主** | 外部客户端 | 调用用户模型、承接当天聊天、安装陪伴规范、调度独立后台整理与增量游标；不直接碰存储文件 |
-| **MCP 协议层** | `src/mcp/` | 注册 8 个 stdio 工具、Zod 参数校验、结构化 `INVALID_INPUT`（含精确 `field`）、`SAFE_MODE=1` 写拦截、诊断脱敏与优雅排空 |
-| **记忆核心** | `src/memory/` | 校验逐字原话与目标、解算状态与证据闭包、裁决 `K=100` 容量竞争；召回模块拆分为 [recall.ts](../src/memory/recall.ts)、[recall-select.ts](../src/memory/recall-select.ts)、[recall-render.ts](../src/memory/recall-render.ts) |
-| **持久化门面** | `src/persistence/` | JSON 原子存储与历史归档分片、跨进程互斥围栏、SQLite WAL 账本、FTS5/Bigram 检索（含对账前存活判定）、只读屏障 `read_both()` 与显式对账 |
+| 分层 | 入口 / 路径 | 核心职责（做什么） | 明确不管什么 |
+| --- | --- | --- | --- |
+| **Agent 宿主 / 后台任务** | 外部客户端 | 调用用户模型、承接当天聊天、安装陪伴规范、定时扫描授权本地日志并维护独立增量游标 | 不直接读写 SQLite 或绕过门面改 JSON |
+| **MCP 协议层** | [tools.ts](../src/mcp/tools.ts)（`src/mcp/`） | 暴露 8 个 stdio 工具、Zod 严格校验、把报错统一脱敏为结构化 `INVALID_INPUT`（含精确 `field` 路径）、拦截 `SAFE_MODE=1` 写入、停机时优雅排空在途请求 | 不做语义提取，不猜测用户意图 |
+| **记忆核心** | [core.ts](../src/memory/core.ts)（`src/memory/`） | 核验逐字原话与目标唯一性、按双主体与分叉视点裁剪可见性、解算有效状态与 `K=100` 容量竞争、按 L0–L3 分级装配上下文；召回拆分为 [recall.ts](../src/memory/recall.ts)、[recall-select.ts](../src/memory/recall-select.ts)、[recall-render.ts](../src/memory/recall-render.ts) | 不调用大模型，不用正则表达式代替 AI 语义理解 |
+| **持久化门面** | [facade.ts](../src/persistence/facade.ts)（`src/persistence/`） | JSON 原子存储与历史归档分片、跨进程互斥锁、SQLite WAL 账本、FTS5/Bigram 索引同步及跨存储只读屏障 `read_both()`（[coordinator.ts](../src/persistence/coordinator.ts)）与显式对账 | 不把搜索索引初筛结果直接当作最终事实 |
+
+### 三层存储与“三种价值”分离
+
+- **宿主聊天日志与凭证表**：日常陪聊原话由宿主自己保管；`recall_context` 签发的 `sessionMatchToken`（`wm_<hex>`）登记于 `DATA_DIR/session-watch-registry.json`，后台监听与两阶段字节游标保存在 `DATA_DIR/host-digest-cursor.json`（多宿主各自设任务时可分文件）。平时零全目录扫描，仅在存在未绑定凭证时按 `issuedAt - 60_000` 窄发现新窗口；只要宿主能给出稳定消息坐标，前后台就共用 `sourceMessage: { host, sessionId, messageId }`（本地 JSON 聊天消息可用 `hostMid` 归一化）认出同一条发言。
+- **`DATA_DIR` 下的 JSON**：保存实例元信息 `instance.json`、角色与剧情线主档，以及不可变归档分片。每次 `turn` 按完整一轮原子提交，每条消息分配不可复用的内容版本 ID `mid`。
+- **`memory/memory.sqlite`（SQLite WAL）**：保存 `experiences`（原文锚点、事件类型、双时钟坐标与 `long_term_scope`）、`experience_edges`（分离 `hard_proof` 硬证明、`effect` 状态变化与 `soft_link` 语义关联）、`memory_items`（`K=100` 核心池资格）、`receipts`（幂等收据）及可随时从 JSON 重建的定位与搜索索引。
+
+> **状态与价值解耦**：改期不是“涂改”旧记录，而是新增一条带时间线和效果边的“改期经历”挂在原事项上。系统把三件事彻底拆开：**长期保留价值 $L_i$** 决定哪些事项留在 $K=100$ 核心池、**快照价值 $R^{\mathrm{snapshot}}$** 决定开场快照要不要主动带入、**查询价值 $R^{\mathrm{query}}$** 决定追问旧事时从全量历史取哪些证据（数学定义见 [记忆数学模型](memory-model.md)）。因此“现在约在哪天”由可见状态边推导，“下次开场要不要带入”由核心资格决定，改过三次时间的约定仍然只占 1 个核心名额。
 
 ---
 
@@ -68,30 +78,40 @@ flowchart TD
 | 级别 / 模式 | 默认预算与条数 | 装配范围与边界保护 |
 | --- | --- | --- |
 | **L0 必装层（开场）** | 优先于一切可选内容 | 严格按 **称呼（`name`） > 角色设定（`roleCore`，受预算保护） > 硬边界（`boundary`） > 活跃约定（`active commitment`）** 装配，临界预算下做整段精确复验；缺席必备项写入 `missingRequiredMemoryIds` |
-| **L1 热缓存（开场空查询）** | 默认展开 **25 条**核心事项（Schema 默认 `maxCandidates=100`，显式传 `maxCandidates: 200` 可全量展开 $K=100$），默认 `8192` Token | 只预载可见且未抑制的 `core` / `protected_core` 活跃事项 |
+| **L1 热缓存（开场空查询）** | 空查询默认节点上限 `maxCandidates = 200`，L1 默认展开至多 **25 条**核心事项；显式传 `maxCandidates: 200` 可全量展开 $K=100$，默认 `8192` Token | 只预载可见且未抑制的 `core` / `protected_core` 活跃事项 |
 | **L2 紧凑主题目录（开场）** | 超出 L1 的核心话题缩为 `l2Topics` | 渲染为 `【其他已记话题（聊到时可查史）】`；预算紧张时先砍目录保人设，绝不泄露猫未知、抑制、退档、失效或 `never_agreed` 的话题 |
 | **L3 主动查史（非空 `query`）** | 默认 `48` 证据节点、`2048` Token、`recentMessageLimit=12` | 跨全部可见历史与归档聊天分片执行 FTS5 + Bigram + 子串搜索；最高报 `sufficient_approx` 并附边界提示；极限小预算回退时同步清空结构化字段 |
 
 ```mermaid
 flowchart TD
-    Schedule["宿主独立 Automations 或 Scheduled"] --> Scan{"本地会话有新增内容"}
-    Scan -->|"无"| Noop["返回 NOOP"]
-    Scan -->|"有"| Extract["筛选陪伴片段并按 subject='user' 查证"]
-    Extract --> Commit["带 sourceMessage 与逐字 anchorText 批量提议"]
-    Commit -->|"已落盘或明确跳过"| Cursor["原子推进连续处理游标"]
-    Commit -->|"可重试冲突"| Retry["保留片段；VERSION_CONFLICT 刷新后换新 requestId"]
+    Schedule["宿主独立 Automations 或 Scheduled"] --> Check{"存在未绑定 sessionMatchToken 或冷启动"}
+    Check -->|"否"| Tracked["仅按 stat 检查已绑定 confirmed/pending 窗口"]
+    Check -->|"是"| Narrow["按 issuedAt-60s 或 24h 基线窄发现并绑定 pending"]
+    Tracked -->|"无改动"| Noop["返回 NOOP（零全扫）"]
+    Tracked -->|"有增量"| Window["重叠滑动窗口（最多 5 个/轮，可按需 lookback）"]
+    Narrow --> Window
+    Window -->|"pending 确认通过 / confirmed"| Commit["subject='user' 查证并提议；ENOENT 优雅归档"]
+    Commit -->|"逐文件完成或跳过"| Cursor["正常推进 byteOffset 并原子落盘游标"]
 ```
 
 ---
 
-## 4. 一致性、前后台去重与容量竞争
+## 4. 一致性、前后台去重与异常兜底
 
-- **只读屏障 `read_both()`**：采样 JSON 头 `H0`，核对本分支与祖先同步水位，在固定 SQLite 快照上投影，再复核 `H1`、实例 ID 与授权世代；失配时有限重试或显式降级。底层 `index.searchVisible` 与主召回共用宿主消息存活判定，即使在显式对账前也能过滤已编辑/重抽/截断/重置的旧经历，而 `character_independent` 独立原话在 `reset` 后仍可查。
-- **开场按需读取**：从未抑制的核心版本和卡片投影所需来源出发，在同一个 SQLite 快照内补齐出向硬证明与状态目标、入向状态来源及原话隔离依赖。历史开场仍使用请求的知情/分叉上限；多重证明、汇合状态边或过大的闭包回退全量投影。公开视点与情绪参考另取谱系内最大可见发生时点。没有跨请求的 HEAD 状态缓存。
-- **查史候选下推**：原 FTS5/Bigram 的命中与权重不变。独立派生索引找出可能命中归一化原话/主题子串的经历，精确复验权威字段；缺少索引或查询包含未覆盖短词时保留全量子串路径。激活度只为排序候选读取，核心资格只为待渲染闭包读取。L2 目录继续使用开场优先级、时间及稳定 ID 排序，并跳过 L0/L1 已覆盖的主题。
+- **只读屏障 `read_both()`**：采样 JSON 头 `H0`，核对本分支与祖先同步水位，在固定 SQLite 快照上投影，再复核 `H1`、实例 ID 与授权世代；失配时有限重试或显式降级，**只读路径零写入**。底层 `index.searchVisible` 与主召回共用宿主消息存活判定，即使在显式对账前也能过滤已编辑/重抽/截断/重置的旧经历，而 `character_independent` 独立原话在 `reset` 后仍可查。
+- **开场按需读取与查史下推**：从未抑制的核心版本和卡片投影所需来源出发，在同一个 SQLite 快照内补齐出向硬证明与状态目标、入向状态来源及原话隔离依赖（多重证明、汇合状态边或过大闭包回退全量投影；公开视点与情绪参考另取谱系内最大可见发生时点，无跨请求 HEAD 缓存）。查史阶段原 FTS5/Bigram 命中与权重不变，独立派生索引下推归一化原话/主题子串后再精确复验权威字段（详见 [召回性能审查](recall-performance.md)）。
 - **显式空闲维护**：内部调用方在后台对账之后、确定空闲时调用 `maintainIdle()`，以零等待围栏和 SQLite 连接分批清除陈旧派生索引，并从工作线程检查点与优化统计。无自动定时器，不由召回触发；收据保留原有永久重放与同号异文拒绝语义。
 - **前后台同消息识别与变体去重**：外部宿主传同一 `sourceMessage: { host, sessionId, messageId }`（本地聊天用 `hostMid` 归一化）时，在同一锚点下唯一满足子串包含关系的长短摘录自动复用同一事项；同一发言内不相交的双承诺各自成项；多候选歧义返回 `AMBIGUOUS_PROPOSAL`；次日不同 `sourceMessage` 保留独立来源。
-- **原子写入与容量池**：遵循 `membership` → 字典序 `threads` → 短 `auth` 锁序与 `BEGIN IMMEDIATE`。每位用户跨角色、剧情线共享默认 $K=100$ 核心名额；显式 `pin` 与重要活跃约定绕过 `REPLACEMENT_DELTA`（`0.2`）；`coverageKey` 按 `(branchId, subject, coverageKey)` 隔离。全受保护满额时新经历存入 `archived_history` 并在回执明确告知。
+- **原子写入与容量池**：遵循 `membership` → 字典序 `threads` → 短 `auth` 锁序与 `BEGIN IMMEDIATE`。每位用户跨角色、剧情线共享默认 $K=100$ 核心名额；显式 `pin` 与重要活跃约定绕过 `REPLACEMENT_DELTA`（`0.2`），`coverageKey` 按 `(branchId, subject, coverageKey)` 隔离。全受保护满额时新经历存入 `archived_history` 并在回执明确告知。
+
+### 异常与改史兜底表
+
+| 意外场景 | 系统兜底行为 |
+| --- | --- |
+| **同请求重试或并发写冲突** | 同 `(source, requestId)` 且同载荷直接重放原回执；同号异文返 `ID_CONFLICT`；版本落后返 `VERSION_CONFLICT` 提示先重读刷新再用新 `requestId` 提交。 |
+| **聊天编辑、重抽、截断或重置** | **即使尚未显式运行对账**，底层 `index.searchVisible` 也与主召回共用同一套宿主消息存活判定，立刻屏蔽已退役的旧聊天经历；独立长期记忆（`character_independent`）在 `reset` 后依然可查。显式对账时再沿 `hard_proof` 反向级联失效并清理搜索索引。 |
+| **安全模式或授权变更** | `SAFE_MODE=1` 拦截所有写入；读取交付前再次核验 `authEpoch` 与 `storeInstanceId`，发生变化即拒交旧结果。 |
+| **备份与跨目录恢复** | 停机后完整打包 `DATA_DIR`；恢复到新目录时轮换 `storeInstanceId` 使旧缓存与旧快照凭证自动失效。 |
 
 ---
 
@@ -105,3 +125,17 @@ flowchart TD
 | 角色管理 | `list_characters`、`get_character`、`create_character`、`import_character_card` | 发现角色、读取剧情线与分区头、文本建角或 Base64 导入角色卡 |
 | 记忆读写 | `recall_context`、`propose_memory` | 分级读取开场快照/按需查史；提交带逐字证据的记忆提议或容量/治理调控 |
 | 剧情线 | `manage_thread` | 创建额外剧情线或按 CAS 重置指定分区 |
+
+---
+
+## 6. 验证清单
+
+在 Node.js `>=26.0.0` 下运行 `npm run check`（`tsc --noEmit`）与 `npm test`（受限沙盒遇到 `spawn EPERM` 时可使用 `npm run test:inproc`）：
+
+| 验证目标 | 对应测试入口 | 核心检查点 |
+| --- | --- | --- |
+| **全链路 stdio 接入与后台整理（`R01、R02、R04、R07`）** | [agent-e2e-eval.test.ts](../test/agent-e2e-eval.test.ts) | 工具发现、默认 `cat` 开场快照、零逐轮写陪聊、重启恢复与重置 |
+| **多级召回、去重、视点与容量（`R03、R05、R06、N02`）** | [memory-dynamics.test.ts](../test/memory/memory-dynamics.test.ts) · [core-capacity.test.ts](../test/memory/core-capacity.test.ts) · [core-capacity-mcp.test.ts](../test/mcp/core-capacity-mcp.test.ts) | L0–L3 分级与极限回退、`sourceMessage` 变体去重、`pin` 保护、`coverageKey` 隔离、多进程抢名额与重放 |
+| **安全边界、搜索可见性与崩溃恢复（`N01、N03、N04`）** | [mcp-review.test.ts](../test/mcp/mcp-review.test.ts) · [persistence-review.test.ts](../test/persistence/persistence-review.test.ts) · [persistence-v1.test.ts](../test/persistence/persistence-v1.test.ts) | `SAFE_MODE`、`INVALID_INPUT` 精确 `field`、对账前 `searchVisible` 过滤、锁序、水位失配降级与旧档兼容 |
+
+[开发规范入口](dev-agents.md) · [需求说明](requirements.md) · [接入与后台任务](setup.md) · [项目原则与开发护栏](principles.md) · [Agent API](api-reference.md) · [数据层架构](data-schema.md) · [记忆数学模型](memory-model.md) · [召回性能审查](recall-performance.md)
