@@ -21,6 +21,7 @@ const DEFAULT_DRAIN_TIMEOUT_MS = 5000;
 export interface CreateWriteMcpServerOptions {
   facade: PersistenceFacade;
   memoryCore?: MemoryCore;
+  dataDir?: string;
   tracker?: InFlightTracker;
   safeMode?: boolean;
   shutdownSignal?: AbortSignal;
@@ -68,6 +69,7 @@ export function createWriteMcpServer(options: CreateWriteMcpServerOptions): McpS
     serverName,
     serverVersion,
     safeMode,
+    dataDir: options.dataDir ?? options.facade.dataDir,
     tracker: options.tracker,
     shutdownSignal: options.shutdownSignal,
   });

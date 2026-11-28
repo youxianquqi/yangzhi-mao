@@ -165,6 +165,7 @@ export function createPersistenceFacade(options: CreatePersistenceFacadeOptions)
   }
 
   return {
+    dataDir,
     readInstanceMeta: () => chatStore.readInstanceMeta(),
     bumpAuthEpoch: () => chatStore.bumpAuthEpoch(),
     rotateInstanceId,

@@ -165,7 +165,7 @@ export const RecallContextInputSchema = z
       .min(1)
       .max(200)
       .optional()
-      .describe('Max evidence nodes in closure output (1-200, default 100 for empty query or 48 for history search).'),
+      .describe('Max evidence nodes in closure output (1-200, default 200 for empty query or 48 for history search).'),
     roleCoreChars: z
       .number()
       .int()
@@ -331,6 +331,10 @@ export const RecallContextOutputSchema = z.object({
   renderedContext: z.string(),
   totalEstimatedTokens: z.number().int(),
   tokenBudget: z.number().int(),
+  sessionMatchToken: z
+    .string()
+    .optional()
+    .describe('Code-issued session watch token for background log matching; never echo into renderedContext or companion replies.'),
 });
 
 // ----------------------------------------------------------------------------

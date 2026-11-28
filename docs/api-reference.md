@@ -23,7 +23,7 @@
 | `get_runtime_status` | 只读 | `{}`（strict） | `status`, `protocol`, `serverName`, `serverVersion`, `clientSource`, `storeInstanceId`, `authEpoch`, `safeMode`, `characterCount`, `capabilities`, `updatedAt` | 可并发 |
 | `list_characters` | 只读 | `{}`（strict） | `characters: CharacterSummary[]`（按 `characterId` 排序） | 可并发 |
 | `get_character` | 只读 | `characterId`, `includeThreads?=true` | `character`, `threads: ThreadSummary[]`（含各分区 `generation`/`revisionSeq`/`revisionToken`） | 可并发 |
-| `recall_context` | 只读 | `characterId`, `threadId?`, `partitionId?`, `subject?='cat'`, `query?=''`, `viewpoint?`, `tokenBudget?`, `recentMessageLimit?`, `maxCandidates?`, `roleCoreChars?`, `provider?`, `model?` | `status` (`verified`/`degraded`), `degradedReason?`, `sufficiency`, `missingRequiredMemoryIds?`, `l2Topics?`, `branchId`, `subject`, `viewpoint`, `evidenceVersion`, `head`, `roleCore`, `recentMessages`, `evidence`, `chatHits`, `userCardFacts`, `emotionSummary?`, `effectiveStates`, `renderedContext`, `totalEstimatedTokens`, `tokenBudget` | 默认 `subject='cat'`；走 `read_both()`，结合 `retention_state` 排序与 `token_calibration` 校准；交付前二次核验 `authEpoch` 与 `storeInstanceId`；`renderedContext` 纯视图渲染不重复计费 |
+| `recall_context` | 只读 | `characterId`, `threadId?`, `partitionId?`, `subject?='cat'`, `query?=''`, `viewpoint?`, `tokenBudget?`, `recentMessageLimit?`, `maxCandidates?`, `roleCoreChars?`, `provider?`, `model?` | `status` (`verified`/`degraded`), `degradedReason?`, `sufficiency`, `missingRequiredMemoryIds?`, `l2Topics?`, `branchId`, `subject`, `viewpoint`, `evidenceVersion`, `head`, `roleCore`, `recentMessages`, `evidence`, `chatHits`, `userCardFacts`, `emotionSummary?`, `effectiveStates`, `renderedContext`, `totalEstimatedTokens`, `tokenBudget`, `sessionMatchToken?` | 默认 `subject='cat'`；走 `read_both()`，结合 `retention_state` 排序与 `token_calibration` 校准；交付前二次核验 `authEpoch` 与 `storeInstanceId`；`renderedContext` 纯视图渲染不重复计费；非 `SAFE_MODE` 且 `verified` 时签发 `sessionMatchToken`（`wm_<hex>`）并写入 `session-watch-registry.json`，严禁写入 `renderedContext` 或角色回复 |
 | `create_character` | 写入 | `characterId?`, `name`, `description`, `greeting?`, `structuredProfile?`, `activePartitionId?` | `characterId`, `name`, `description`, `greeting`, `structuredProfile?`, `activePartitionId`, `defaultThreadDeleted`, `createdAt`, `updatedAt` | `SAFE_MODE=1` 拒绝；持 `{ membership, threads }` 锁；重复 ID 抛 `CHARACTER_EXISTS` |
 | `import_character_card` | 写入 | `dataBase64`（<=8MB 字符）, `format?='auto'|'png'|'json'`, `characterId?`, `activePartitionId?` | `imported: true`, `sourceFormat`, `cardSpec`, `character` | `SAFE_MODE=1` 拒绝；持 `{ membership, threads }` 锁 |
 | `propose_memory` | 写入 | `characterId`, `threadId?`, `partitionId?`, `requestId`, `sourceMessage?`, `subject?='user'`, `anchorText`, `proposals[]`, `capacityK?`, `expectedEvidenceVersion?`, `occurredAt?`, `knownAtUser?`, `knownAtCat?`, `longTermScope?`, `hostMid?`, `hostGeneration?`, `hostPosition?`, `parentBranchId?`, `forkStoryTurn?` | `accepted`, `replay`, `source`, `branchId`, `evidenceVersion`, `anchorId`, `experienceIds`, `projectedFactKeys`, `affectedSummary`, `capacityK?`, `capacityStatus?` | `SAFE_MODE=1` 拒绝。外部主体固定为 `user`，请求按 `(source, requestId)` 幂等。传 `hostMid` 时校验宿主原话。 |
@@ -49,10 +49,10 @@
 
 | 调用方式 | 默认预算 | 行为 |
 | --- | --- | --- |
-| `recall_context({ characterId, subject: "cat", query: "" })` | `tokenBudget=8192`，Schema 默认 `maxCandidates=100`（L1 默认展开至多 25 条；传 `maxCandidates: 200` 可全量展开 $K=100$） | 多级开场快照（L0→L1→L2）：优先保住 **称呼 `name` > `roleCore` > `boundary` > `active commitment`**（临界预算下对必备项做整段精确复验），L1 展开高优先级核心事项，其余可见核心话题缩为 `l2Topics` 目录（预算紧张时先砍目录保人设，且绝不泄露猫未知、抑制、退档、失效或 `never_agreed` 话题）。 |
+| `recall_context({ characterId, subject: "cat", query: "" })` | `tokenBudget=8192`，空查询默认节点上限 `maxCandidates=200`（L1 默认展开至多 25 条核心事项；显式传 `maxCandidates: 200` 可全量展开 $K=100$） | 多级开场快照（L0→L1→L2）：优先保住 **称呼 `name` > `roleCore` > `boundary` > `active commitment`**（临界预算下对必备项做整段精确复验），L1 展开高优先级核心事项，其余可见核心话题缩为 `l2Topics` 目录（预算紧张时先砍目录保人设，且绝不泄露猫未知、抑制、退档、失效或 `never_agreed` 话题）。 |
 | `recall_context({ characterId, subject: "cat", query })` | `maxCandidates=48`，`tokenBudget=2048`，`recentMessageLimit=12` | L3 主动查史：用 FTS5、Bigram 与子串检索全部可见历史（含退档事项与归档聊天分片），补齐强关系及更正/取消/兑现闭包。即使命中完整证据，最高也只返回 `sufficient_approx` 并附边界提示；聊天命中带 `branchId`、`generation`、`mid` 与 `ordinal`。 |
 
-`maxCandidates` 限制装配的证据节点数，每项可能占多个节点。(K) 限制核心事项数。召回的 `evidence` 在经历关联稳定事项时带 `memoryId`、`coreStatus` 与可选 `correctionKind`。情绪投影按主体与类别各选最多五条可见有效样本，可按历史视点重算。召回、渲染和该投影都不强化激活度，也不改变核心资格。
+`maxCandidates` 限制装配的证据节点数，每项可能占多个节点。(K) 限制核心事项数。召回的 `evidence` 在经历关联稳定事项时带 `memoryId`、`coreStatus` 与可选 `correctionKind`。情绪投影按主体与类别各选最多五条可见有效样本，可按历史视点重算。召回、渲染和该投影都不强化激活度，也不改变核心资格。非安全模式下，`recall_context` 成功交付 `verified` 结果时会生成结构化元字段 `sessionMatchToken`（`wm_<hex>`），登记于 `<DATA_DIR>/session-watch-registry.json`（`0o600` 原子写，带数量与过期上限，`SAFE_MODE=1` 拒绝写入），**严禁写入 `renderedContext` 或角色台词**，专供后台精确区分陪伴窗口与工程会话并驱动两阶段绑定（`pending` → `confirmed` / `ignored`）。
 
 后台整理宿主日志时使用逐字 `anchorText`。仅当证据来自本项目 JSON 聊天存储时才填写 `hostMid`，可从查史的 `chatHits.mid` 获取。
 
@@ -60,9 +60,9 @@
 
 | 写入意图 | 参数 |
 | --- | --- |
-| 新事实或承诺 | `record` / `commitment`，`targetId: null`。可为该证据提出 `memory.importanceTier`、`snapshotPriority`（0–100）、`coverageKey`（共同覆盖的关注点）和 `coverageLevel`（0 缺失、1 大意、2 状态条件有据）。 |
-| 改期、取消、兑现 | `revise_commitment` / `cancel` / `fulfill`，`targetId` 为可见的当前活跃承诺经历 ID。沿用原 `memoryId`。 |
-| 更正 | `correct` 指向可见的被更正经历。明确澄清从未同意时传 `correctionKind: "never_agreed"`，其他事实更正可传 `"fact"`。 |
+| 新事实或承诺 | `record` / `commitment`，`targetId: null`。单线剧情事件与约定建议前后台统一显式传 `longTermScope: "branch"`，仅称呼、永久硬边界或跨线个人档案传 `"character_independent"`（或不传走独立默认）。可为该证据提出 `memory.importanceTier`、`snapshotPriority`（0–100）、`coverageKey`（共同覆盖的关注点）和 `coverageLevel`（0 缺失、1 日常/大意、2 状态条件有据）。 |
+| 改期、取消、兑现 | `revise_commitment` / `cancel` / `fulfill`，`targetId` 为可见的当前活跃承诺经历 ID。沿用原 `memoryId`（单线约定保持 `longTermScope: "branch"`）。 |
+| 更正 | `correct` 指向可见的被更正经历。仅 `commitment` 目标澄清从未同意时可传 `correctionKind: "never_agreed"`，普通 `record` 事实更正传 `"fact"`（避免误用触发 `TARGET_INVALID_STATE`）。 |
 | 调整核心资格或抑制 | `govern` 指向可见的事项经历 ID。用户明确要求时设置 `memory.pin`、`suppressInSnapshot`、`removeFromCore` 或 `requestCore`。 |
 | 调整用户总容量 | `capacityK` 为正安全整数。用户原话放入 `anchorText`，可传 `proposals: []`。缩容先淘汰普通核心，低于受保护数量时整笔拒绝。 |
 
@@ -187,6 +187,9 @@
 | 记录编解码与校验 | `ID_PATTERN`, `PARTITION_PATTERN`, `normalizeId`, `normalizePartitionId`, `findPartition`, `isValidStoredMessage`, `isValidArchiveRef`, `isValidPartitionSession`, `isValidThreadRecord`, `isValidCharacterRecord`, `isValidInstanceMeta`, `createEmptyPartition`, `mintUniqueMid`, `buildHead` | `src/persistence/chat-record-codec.ts` | ID 校验、JSON 存档结构完整性校验、稳定 `mid` 铸造与 `HostHead` 构造 |
 | 底层 Store 工厂 | `createJsonChatStore`, `createSqliteLedgerStore`, `createIndexSyncService`, `createConsistencyCoordinator`, `readBranchSyncFromDb`, `readWatermarkFromDb` | `json-chat-store.ts` / `sqlite-ledger-store.ts` / `index-sync.ts` / `coordinator.ts` | 仅在编写自定义集成测试或扩展持久化组件时使用；业务代码应通过 `createPersistenceFacade` 访问 |
 | 变更与错误工厂 | `assertExpectedCas`, `applyEditMutation`, `applyRegenerateMutation`, `applyTruncateMutation`, `applyResetMutation`, `PersistenceError`, `persistenceError(code, msg, cause?)` | `chat-mutations.ts` / `types.ts` | 分区 CAS 校验、4 类改史/重置原语、标准持久化异常构造 |
+| 跨宿主凭证与状态机 | `issueSessionWatchToken`, `readSessionWatchRegistry`, `matchSessionWatchTokens`, `readHostWatchState`, `saveHostWatchState`, `registerPendingWatch`, `confirmPendingWatch`, `rejectOrIgnoreWatch`, `advanceWatchCursor`, `resetWatchEntryForTruncation`, `archiveMissingWatchEntry` | `src/persistence/session-watch.ts` | 签发 `wm_<hex>` 唯一凭证并维护 `session-watch-registry.json`（`0o600`、数量/过期上限、`SAFE_MODE=1` 拒写）与 `host-digest-cursor.json` 两阶段状态机（`pending` → `confirmed` / `ignored` / `rejected`） |
+| 滑动窗口与向前扩读 | `readSlidingWindow`, `expandWindowLookback`, `scanFileForRegistryTokens`, `pollWatchedFile`, `pollHostWatchBatch` | `src/persistence/host-digest-window.ts` | UTF-8 与完整换行符对齐的重叠滑动窗口（`overlapContext` + `deltaChunk`）、按需向前扩读（`lookbackBytes` 至文件头 `0` 或上限）、文件截断重置及 `ENOENT` 优雅归档跳过 |
+| 后台整理 CLI | `collectCandidateLogFiles`, `runHostDigestScan`, `runHostDigestCommit` | `src/persistence/host-digest-cli.ts` | 为宿主独立定时任务提供 `scan` / `lookback` / `commit` 命令行与可测入口 |
 
 ## 五、标准错误码与关键约束速查
 
@@ -204,11 +207,11 @@
 
 ### 来源去重、容量保护与多级召回语义
 
-1. **同消息识别与变体去重**：宿主能提供稳定消息坐标时，前台和后台都传入同一 `sourceMessage: { host, sessionId, messageId }`（本地聊天可用 `hostMid` 归一化）；三项取自宿主名称、原始会话及消息位置，不用摘要或随机数代替。在同一锚点下，唯一满足子串包含关系的长短摘录自动复用同一事项；同一发言内不相交的双承诺各自成项；多候选歧义返回 `AMBIGUOUS_PROPOSAL`；次日不同 `sourceMessage` 保留独立来源。缺少可靠坐标时省略 `sourceMessage`，仅保证 `(source, requestId)` 重放。
-2. **视点默认与容量保护**：`recall_context` 默认 `subject='cat'` 防止陪伴开场误读仅用户知情内容，后台查证显式传 `subject='user'`。容量竞争中，显式 `pin` 与重要活跃约定绕过 `REPLACEMENT_DELTA`（`0.2`），`coverageKey` 按 `(branchId, subject, coverageKey)` 隔离；普通换入使用净收益门槛，全受保护时优先选择损失最小的可移出普通核心。
+1. **同消息识别与变体去重**：宿主前后台均能提供稳定消息坐标时，传入同一 `sourceMessage: { host, sessionId, messageId }`（本地聊天可用 `hostMid` 归一化）；三项取自宿主名称、原始会话及消息位置，不用摘要或随机数代替。在同一锚点且同一 `longTermScope`（单线剧情统一显式 `"branch"`，跨线档案用 `"character_independent"`）下，唯一满足子串包含关系的长短摘录自动复用同一事项；同一发言内不相交的双承诺各自成项；多候选歧义返回 `AMBIGUOUS_PROPOSAL`；次日不同 `sourceMessage` 保留独立来源。多数外部宿主前台缺少可靠坐标时省略 `sourceMessage`，由后台提交前先按关键词 `recall_context(subject: "user")` 查证防重（仅保证 `(source, requestId)` 重放）。
+2. **视点默认与容量保护**：`recall_context` 默认 `subject='cat'` 防止陪伴开场误读仅用户知情内容，后台查证显式传 `subject='user'`。容量竞争中，显式 `pin` 与重要活跃约定绕过 `REPLACEMENT_DELTA`（`0.2`），`coverageKey` 按 `(branchId, subject, coverageKey)` 隔离；普通换入使用净收益门槛（`REPLACEMENT_DELTA = 0.2`）；硬保护项（显式 `pin` 或重要活跃约定）满容时绕过该门槛，优先换出损失最小的可移出普通核心；若全池 $K$ 个名额均受保护，新事项仍存入 `archived_history` 并在回执返回 `full_all_protected`。
 3. **L0–L3 多级读取与极限一致性**：
    - **L0 必装层**：按 **称呼（`name`） > 角色核心设定（`roleCore`，受预算保护） > 硬边界（`boundary`） > 活跃约定（`active commitment`）** 装配，临界预算下做整段精确复验；`missingRequiredMemoryIds` 严格依据最终交付结果计算。
-   - **L1 热缓存**：空查询开场默认最多展开 **25 条**高优先级核心事项；显式传入 `maxCandidates: 200` 可全量展开 $K=100$。
+   - **L1 热缓存**：空查询默认节点上限 `maxCandidates = 200`，默认展开至多 **25 条**高优先级核心事项；显式传入 `maxCandidates: 200` 可全量展开 $K=100$。
    - **L2 紧凑主题目录**：超出 L1 的可见核心事项提炼为 `l2Topics`（渲染为 `【其他已记话题（聊到时可查史）】`），预算紧张时先砍目录保人设，绝不泄露猫未知、抑制、退档、失效或 `never_agreed` 的话题。
    - **L3 主动查史与极限回退**：带 `query` 查史（默认 `2048` Token）即使命中完整闭包也最高返回 `sufficient_approx` 并附边界提示；极端小预算回退时同步清空结构化字段，保持 `renderedContext` 与 JSON 返回完全一致。
 

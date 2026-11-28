@@ -521,6 +521,7 @@ export interface ConsistencyCoordinator {
 }
 
 export interface PersistenceFacade {
+  readonly dataDir?: string;
   // 1. Host metadata & cross-process lock fence (membership -> sorted threads -> short auth)
   readInstanceMeta(): Promise<StoreInstanceMeta>;
   bumpAuthEpoch(): Promise<StoreInstanceMeta>;

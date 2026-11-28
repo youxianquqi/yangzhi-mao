@@ -89,6 +89,7 @@ export interface RegisterToolsContext {
   serverName: string;
   serverVersion: string;
   safeMode: boolean;
+  dataDir?: string;
   tracker?: InFlightTracker;
   shutdownSignal?: AbortSignal;
 }

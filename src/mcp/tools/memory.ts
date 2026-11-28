@@ -1,4 +1,5 @@
 import type { ProposeRejectionCode } from '../../memory/types.ts';
+import { issueSessionWatchToken } from '../../persistence/session-watch.ts';
 import { McpToolError } from '../errors.ts';
 import {
   ProposeMemoryInputSchema,
@@ -60,7 +61,8 @@ function proposalErrorField(code: ProposeRejectionCode, reason: string, index?: 
  * Registers consistent-read memory recall and fenced proposal commit tools.
  */
 export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
-  const { server, facade, memoryCore, safeMode, executeTool } = ctx;
+  const { server, facade, memoryCore, safeMode, dataDir, executeTool } = ctx;
+  const resolvedDataDir = dataDir ?? facade.dataDir;
 
   registerValidatedTool(
     server,
@@ -68,7 +70,7 @@ export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
     {
       title: 'Recall Context',
       description:
-        'Read the opening or daily snapshot with an empty query once per session or real-world day. For companion replies set subject to "cat", including when looking up history. Related records may leave the answer unknown. Ordinary turns reuse the host conversation.',
+        'Read the opening or daily snapshot with an empty query once per session or real-world day. For companion replies set subject to "cat", including when looking up history. Related records may leave the answer unknown. Ordinary turns reuse the host conversation. Never repeat sessionMatchToken in companion replies.',
       inputSchema: RecallContextInputSchema,
       outputSchema: RecallContextOutputSchema,
       annotations: {
@@ -113,6 +115,20 @@ export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
           authorizedMeta.storeInstanceId !== currentMeta.storeInstanceId
         ) {
           throw new McpToolError('AUTH_REVOKED', 'Recall authorization changed before delivery.');
+        }
+        if (!safeMode && recalled.status === 'verified' && resolvedDataDir) {
+          const watchEntry = await issueSessionWatchToken({
+            dataDir: resolvedDataDir,
+            characterId: scope.characterId,
+            threadId: scope.threadId,
+            partitionId: scope.partitionId,
+            safeMode,
+            signal,
+          });
+          return {
+            ...(recalled as unknown as Record<string, unknown>),
+            sessionMatchToken: watchEntry.token,
+          };
         }
         return recalled as unknown as Record<string, unknown>;
       }, reqCtx.mcpReq.signal),
