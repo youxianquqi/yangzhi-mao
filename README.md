@@ -1,4 +1,4 @@
-# 🐈 养只猫（Raise a Cat）【项目测试中不保证稳定】
+# 🐈 养只猫（Raise a Cat）【项目目前不可用，测试中不保证稳定】
 
 ![养只猫项目头像](assets/project-avatar.webp)
 
