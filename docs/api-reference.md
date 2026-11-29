@@ -7,49 +7,58 @@
 
 | 需求场景 | 首选直接调用接口 | 所在文件 | 说明 |
 | --- | --- | --- | --- |
-| 外部 Agent（Claude Code / Codex 等）接入 | 8 个 MCP Tools（stdio） | `src/mcp/tools.ts`（入口）+ `src/mcp/tools/*.ts` / `server.ts` | 自带 Zod 校验与 `.describe()`、脱敏、`SAFE_MODE` 拦截与优雅排空 |
+| 外部 Agent（Claude Code / Codex 等）接入 | 10 个 MCP Tools（stdio） | `src/mcp/tools.ts`（入口）+ `src/mcp/tools/*.ts` / `server.ts` | 自带 Zod 校验与 `.describe()`、脱敏、`SAFE_MODE` 拦截、操作日志与优雅排空 |
 | 进程内记忆提议、召回、改史/重置联动 | `createMemoryCore(facade)` | `src/memory/core.ts` | 自动处理祖先分支锁序、对账、授权世代核验与事务 |
 | 角色/剧情线/分区/聊天轮次/SQLite 快照读写 | `createPersistenceFacade(opts)` | `src/persistence/facade.ts` | 统一封装 JSON 原子写、跨进程锁、索引同步与 `read_both()` |
 | 纯函数校验、Token 估算、分词、角色卡解析 | 各子模块导出纯函数 | `verify.ts` / `recall.ts` / `recall-select.ts` / `recall-render.ts` / `search-tokens.ts` / `character-card.ts` | 无副作用，可直接复用在测试、新工具里 |
 
 ## 一、MCP 协议层（`src/mcp/`）
 
-### 1.1 MCP 工具全表（8 个已注册工具）
+### 1.1 MCP 工具全表（10 个已注册工具）
 
-前台新会话或跨现实日首次对话调用一次 `recall_context({ characterId, subject: "cat", query: "" })`。日常聊天沿用宿主上下文，用户明确追问时带主题查史（仍保持 `subject: "cat"`）。后台独立读取宿主本地聊天记录增量，查证时显式传 `subject: "user"`，再通过 `propose_memory` 批量提交，记录未变化时直接返回 `NOOP`。后台任务的增量游标由宿主管理。
+前台新会话或跨现实日首次对话调用一次 `recall_context({ characterId, subject: "cat", query: "" })`。日常聊天沿用宿主上下文，用户明确追问时带主题查史（仍保持 `subject: "cat"`）。非安全模式下，任何 `verified` 召回均可返回 `digestDue: true`：从未完成整理，或距 `lastDigestAt` 达到默认 24 小时（可用 `WRITE_DIGEST_INTERVAL_HOURS` 覆盖），并且未在 15 分钟冷却期内。宿主可派发独立子代理或在独立窗口手动执行 `fetch_pending_digest` → 按需以 `subject: "user"` 查证及 `propose_memory` → `commit_digest_cursor`，不由服务启动定时任务。
+
+表内“读”描述业务语义和 MCP 注解，不代表零文件写入：MCP 执行层可另记脱敏操作日志，召回还可写监听凭证与到期冷却。账本投影仍为只读；`SAFE_MODE=1` 禁用这些辅助写入。
 
 | 工具名 | 读写属性 | 关键入参（Zod 校验） | 核心返回字段 | 并发与写保护约束 |
 | --- | --- | --- | --- | --- |
 | `get_runtime_status` | 只读 | `{}`（strict） | `status`, `protocol`, `serverName`, `serverVersion`, `clientSource`, `storeInstanceId`, `authEpoch`, `safeMode`, `characterCount`, `capabilities`, `updatedAt` | 可并发 |
 | `list_characters` | 只读 | `{}`（strict） | `characters: CharacterSummary[]`（按 `characterId` 排序） | 可并发 |
 | `get_character` | 只读 | `characterId`, `includeThreads?=true` | `character`, `threads: ThreadSummary[]`（含各分区 `generation`/`revisionSeq`/`revisionToken`） | 可并发 |
-| `recall_context` | 只读 | `characterId`, `threadId?`, `partitionId?`, `subject?='cat'`, `query?=''`, `viewpoint?`, `tokenBudget?`, `recentMessageLimit?`, `maxCandidates?`, `roleCoreChars?`, `provider?`, `model?` | `status` (`verified`/`degraded`), `degradedReason?`, `sufficiency`, `missingRequiredMemoryIds?`, `l2Topics?`, `branchId`, `subject`, `viewpoint`, `evidenceVersion`, `head`, `roleCore`, `recentMessages`, `evidence`, `chatHits`, `userCardFacts`, `emotionSummary?`, `effectiveStates`, `renderedContext`, `totalEstimatedTokens`, `tokenBudget`, `sessionMatchToken?` | 默认 `subject='cat'`；走 `read_both()`，结合 `retention_state` 排序与 `token_calibration` 校准；交付前二次核验 `authEpoch` 与 `storeInstanceId`；`renderedContext` 纯视图渲染不重复计费；非 `SAFE_MODE` 且 `verified` 时签发 `sessionMatchToken`（`wm_<hex>`）并写入 `session-watch-registry.json`，严禁写入 `renderedContext` 或角色回复 |
+| `recall_context` | 读（有辅助状态） | `characterId`, `threadId?`, `partitionId?`, `subject?='cat'`, `query?=''`, `viewpoint?`, `tokenBudget?`, `recentMessageLimit?`, `maxCandidates?`, `roleCoreChars?`, `provider?`, `model?` | `status` (`verified`/`degraded`), `degradedReason?`, `sufficiency`, `missingRequiredMemoryIds?`, `l2Topics?`, `branchId`, `subject`, `viewpoint`, `evidenceVersion`, `head`, `roleCore`, `recentMessages`, `evidence`, `chatHits`, `userCardFacts`, `emotionSummary?`, `effectiveStates`, `renderedContext`, `totalEstimatedTokens`, `tokenBudget`, `sessionMatchToken?`, `digestDue?` | 默认 `subject='cat'`；走 `read_both()`，结合 `retention_state` 排序与 `token_calibration` 校准；交付前二次核验 `authEpoch` 与 `storeInstanceId`；`renderedContext` 纯视图渲染不重复计费；非 `SAFE_MODE` 且 `verified` 时签发 `sessionMatchToken`（`wm_<hex>`，严禁写入 `renderedContext` 或角色回复）并检查 24h 信号 `digestDue`（`true` 时写 15 分钟冷却锁并在 `renderedContext` 末尾追加隔离注释 `<!-- write:internal digestDue=true; silent; spawn-digest-subagent -->` 作双保险，严禁在角色回复中提及） |
 | `create_character` | 写入 | `characterId?`, `name`, `description`, `greeting?`, `structuredProfile?`, `activePartitionId?` | `characterId`, `name`, `description`, `greeting`, `structuredProfile?`, `activePartitionId`, `defaultThreadDeleted`, `createdAt`, `updatedAt` | `SAFE_MODE=1` 拒绝；持 `{ membership, threads }` 锁；重复 ID 抛 `CHARACTER_EXISTS` |
 | `import_character_card` | 写入 | `dataBase64`（<=8MB 字符）, `format?='auto'|'png'|'json'`, `characterId?`, `activePartitionId?` | `imported: true`, `sourceFormat`, `cardSpec`, `character` | `SAFE_MODE=1` 拒绝；持 `{ membership, threads }` 锁 |
 | `propose_memory` | 写入 | `characterId`, `threadId?`, `partitionId?`, `requestId`, `sourceMessage?`, `subject?='user'`, `anchorText`, `proposals[]`, `capacityK?`, `expectedEvidenceVersion?`, `occurredAt?`, `knownAtUser?`, `knownAtCat?`, `longTermScope?`, `hostMid?`, `hostGeneration?`, `hostPosition?`, `parentBranchId?`, `forkStoryTurn?` | `accepted`, `replay`, `source`, `branchId`, `evidenceVersion`, `anchorId`, `experienceIds`, `projectedFactKeys`, `affectedSummary`, `capacityK?`, `capacityStatus?` | `SAFE_MODE=1` 拒绝。外部主体固定为 `user`，请求按 `(source, requestId)` 幂等。传 `hostMid` 时校验宿主原话。 |
 | `manage_thread` | 写入 | `action: 'create'|'reset'`, `characterId`, `threadId?`, `partitionId?`, `name?`（create 必填）, `expectedGeneration?`, `expectedRevisionSeq?`, `expectedRevisionToken?`, `expectedEvidenceVersion?`（旧客户端兼容字段） | `action`, `characterId`, `threadId`, `partitionId`, `branchId`, `name?`, `generation`, `revisionSeq`, `revisionToken`, `evidenceVersion?`, `invalidatedExperienceIds?`, `preservedIndependentIds?`, `createdAt?` | `SAFE_MODE=1` 拒绝；`create` 持 `membership` 锁；`reset` 持 `threads` 锁 + CAS + 强制对账 |
+| `fetch_pending_digest` | 读（不提交游标） | `mode?='scan'\|'expandBackward'`, `host?`, `dirs?`, `files?`, `cursorFileName?`, `overlapBytes?`, `maxDeltaBytes?`, `maxFilesPerRun?=5`, `filePath?`, `windowStartOffset?`, `lookbackBytes?`, `maxTotalLookbackBytes?`, `alreadyLookedBackBytes?` | `mode`, `status`, `coldStart?`, `directoryScanned?`, `baselineCutoffMs?`, `baselineSkippedCount?`, `actionableCount?`, `remainingCount?`, `items?`, `removedMissing?`, `errors?`, `prependedContext?`, `newWindowStartOffset?`, `bytesAdded?`, `reachedStart?`, `reachedLimit?` | 默认读取登记来源，不持久化扫描得到的监听变更；有未绑定凭证才遍历登记目录发现新文件，按时间过滤候选内容；冷启动有 24h 基线。默认每次最多评估 5 个活跃文件（参数接受 1–20）；`expandBackward` 必须传 `filePath` 和 `windowStartOffset` |
+| `commit_digest_cursor` | 写入 | `cursorFileName?`, `markDigestComplete?=true`, `baseline?`, `updates?=[]`（最多 64 项；`filePath`, `decision`, `nextOffset?`, `size?`, `mtimeMs?`, `host?`, `expectedToken?`, `characterId?`, `threadId?`, `partitionId?`, `pendingSnippetHash?`, `reason?`） | `status: 'ok'`, `lastDigestAt?`, `updatedCount`, `archivedMissingCount`, `results[]` | `SAFE_MODE=1` 拒绝；在游标文件锁内原子保存状态与字节偏移；`markDigestComplete` 为真时更新 `lastDigestAt` 并清冷却；逐项检查 `results`，外层 `status: "ok"` 不表示每项成功 |
+
+后台整理约定：
+- `discovered_pending` 用 `pending` 登记，传入工具返回的 `host`、凭证（映射为 `expectedToken`）、角色、线程、分区及偏移；后续新增内容核验后才 `confirm`。已确认的增量用 `advance`；噪音用 `ignore` / `reject`，截断用 `reset_truncated`，缺失用 `archive_missing`。
+- 状态提交不替代 `propose_memory`；先核对成功回执或明确跳过，再推进对应文件。读取失败或仍有未处理项时，不把该项当作已入库；`status: "noop"` 也应检查 `errors`、`removedMissing` 和冷启动 `baseline`。
+- 扫描结果可能含真实本机路径、匹配凭证和原文窗口，即使诊断错误消息已脱敏，这些字段也不是可公开的诊断材料。显式路径仅用于可信宿主授权的日志。
 
 ### 1.2 MCP 模块导出函数与类
 
 | 导出符号 | 文件 | 签名与用途 |
 | --- | --- | --- |
-| `createWriteMcpServer` | `src/mcp/server.ts` | `(options: CreateWriteMcpServerOptions) => McpServer`：创建并注册全部 8 个工具的 `McpServer` 实例 |
+| `createWriteMcpServer` | `src/mcp/server.ts` | `(options: CreateWriteMcpServerOptions) => McpServer`：创建并注册全部 10 个工具的 `McpServer` 实例 |
 | `startStdioMcpServer` | `src/mcp/server.ts` | `(options?: StartStdioMcpServerOptions) => RunningStdioMcpServer`：启动 stdio MCP 服务，带 `DrainingStdioTransport` 排空、`SIGINT`/`SIGTERM` 处理与干净关闭 |
-| `registerWriteTools` | `src/mcp/tools.ts` | `(ctx: RegisterToolsContext) => void`：对外统一注册入口，编排 `tools/runtime.ts`、`tools/character.ts`、`tools/memory.ts`、`tools/thread.ts` 注册全部 8 个 Write 工具 |
+| `registerWriteTools` | `src/mcp/tools.ts` | `(ctx: RegisterToolsContext) => void`：对外统一注册入口，编排 `tools/runtime.ts`、`tools/character.ts`、`tools/memory.ts`、`tools/thread.ts`、`tools/digest.ts` 注册全部 10 个 Write 工具 |
 | `createInFlightTracker` | `src/mcp/tools.ts`（实装于 `src/mcp/tools/shared.ts`） | `() => InFlightTracker`：在途请求计数器（`isShuttingDown` / `activeCount` / `beginShutdown` / `track` / `drain`） |
-| 领域工具模块与共享辅助 | `src/mcp/tools/` | `shared.ts`（`createToolExecutor`、`resolveThreadScope`、`createCharacterFenced`、摘要映射）、`runtime.ts`（`registerRuntimeTools`）、`character.ts`（`registerCharacterTools`）、`memory.ts`（`registerMemoryTools`）、`thread.ts`（`registerThreadTools`） |
+| 领域工具模块与共享辅助 | `src/mcp/tools/` | `shared.ts`（`createToolExecutor`、脱敏操作日志、`resolveThreadScope`、`createCharacterFenced`、摘要映射）、`runtime.ts`（`registerRuntimeTools`）、`character.ts`（`registerCharacterTools`）、`memory.ts`（`registerMemoryTools`）、`thread.ts`（`registerThreadTools`）、`digest.ts`（`registerDigestTools`） |
 | `parseCharacterCardFromBase64` | `src/mcp/character-card.ts` | `(dataBase64: string, format?: 'auto'|'png'|'json') => ParsedCardImport`：纯内存解析 PNG（`tEXt`/`zTXt`/`iTXt` 的 `chara`/`ccv3`）与 JSON 角色卡（v1/v2/v3/native），防解压炸弹与原型污染 |
 | `McpToolError` | `src/mcp/errors.ts` | `new McpToolError(code, message, { retryable?, field?, proposalIndex?, evidenceVersion?, cause? })`：标准可恢复工具错误类 |
 | `sanitizeDiagnosticText` | `src/mcp/errors.ts` | `(raw: string) => string`：脱敏 Windows/Unix 路径、`file://`、API Key、Bearer/Basic Token 与堆栈（截断 500 字） |
 | `toStructuredError` | `src/mcp/errors.ts` | `(error: unknown) => McpStructuredError`：把 `McpToolError` / `PersistenceError` / `ZodError` / `AbortError` 统一映射为结构化错误 |
 | `toMcpToolErrorResult` | `src/mcp/errors.ts` | `(error: unknown) => CallToolResult`：生成 `isError: true` 的 MCP 标准错误返回体 |
-| Zod Schema 常量 | `src/mcp/schemas.ts` | `IdentifierSchema`（拦截 Windows 保留设备名）、`PartitionIdSchema`、`RequestIdSchema`、`SubjectRoleSchema`、`BranchHeadOutputSchema`、`CharacterSummarySchema`、`StructuredProfileInputSchema`、`StructuredProfileOutputSchema`、`UserCardFactInputSchema`、`EmotionInputSchema`、`ProposalItemInputSchema`，以及全部 8 个工具的 `*InputSchema` / `*OutputSchema` |
+| Zod Schema 常量 | `src/mcp/schemas.ts` | `IdentifierSchema`（拦截 Windows 保留设备名）、`PartitionIdSchema`、`RequestIdSchema`、`SubjectRoleSchema`、`BranchHeadOutputSchema`、`CharacterSummarySchema`、`StructuredProfileInputSchema`、`StructuredProfileOutputSchema`、`UserCardFactInputSchema`、`EmotionInputSchema`、`ProposalItemInputSchema`，以及全部 10 个工具的 `*InputSchema` / `*OutputSchema` |
 
 ### 1.3 快照、按需查史与写回执
 
 | 调用方式 | 默认预算 | 行为 |
 | --- | --- | --- |
-| `recall_context({ characterId, subject: "cat", query: "" })` | `tokenBudget=8192`，空查询默认节点上限 `maxCandidates=200`（L1 默认展开至多 25 条核心事项；显式传 `maxCandidates: 200` 可全量展开 $K=100$） | 多级开场快照（L0→L1→L2）：优先保住 **称呼 `name` > `roleCore` > `boundary` > `active commitment`**（临界预算下对必备项做整段精确复验），L1 展开高优先级核心事项，其余可见核心话题缩为 `l2Topics` 目录（预算紧张时先砍目录保人设，且绝不泄露猫未知、抑制、退档、失效或 `never_agreed` 话题）。 |
+| `recall_context({ characterId, subject: "cat", query: "" })` | `tokenBudget=8192`，空查询默认节点上限 `maxCandidates=200`（L1 默认展开至多 25 条核心事项；显式传 `maxCandidates: 200` 可解除 25 条限制，仍受节点和 Token 预算约束） | 多级开场快照（L0→L1→L2）：优先保住 **称呼 `name` > `roleCore` > `boundary` > `active commitment`**（临界预算下对必备项做整段精确复验），L1 展开高优先级核心事项，其余可见核心话题缩为 `l2Topics` 目录（预算紧张时先砍目录保人设，且绝不泄露猫未知、抑制、退档、失效或 `never_agreed` 话题）。 |
 | `recall_context({ characterId, subject: "cat", query })` | `maxCandidates=48`，`tokenBudget=2048`，`recentMessageLimit=12` | L3 主动查史：用 FTS5、Bigram 与子串检索全部可见历史（含退档事项与归档聊天分片），补齐强关系及更正/取消/兑现闭包。即使命中完整证据，最高也只返回 `sufficient_approx` 并附边界提示；聊天命中带 `branchId`、`generation`、`mid` 与 `ordinal`。 |
 
 `maxCandidates` 限制装配的证据节点数，每项可能占多个节点。(K) 限制核心事项数。召回的 `evidence` 在经历关联稳定事项时带 `memoryId`、`coreStatus` 与可选 `correctionKind`。情绪投影按主体与类别各选最多五条可见有效样本，可按历史视点重算。召回、渲染和该投影都不强化激活度，也不改变核心资格。非安全模式下，`recall_context` 成功交付 `verified` 结果时会生成结构化元字段 `sessionMatchToken`（`wm_<hex>`），登记于 `<DATA_DIR>/session-watch-registry.json`（`0o600` 原子写，带数量与过期上限，`SAFE_MODE=1` 拒绝写入），**严禁写入 `renderedContext` 或角色台词**，专供后台精确区分陪伴窗口与工程会话并驱动两阶段绑定（`pending` → `confirmed` / `ignored`）。
@@ -187,9 +196,10 @@
 | 记录编解码与校验 | `ID_PATTERN`, `PARTITION_PATTERN`, `normalizeId`, `normalizePartitionId`, `findPartition`, `isValidStoredMessage`, `isValidArchiveRef`, `isValidPartitionSession`, `isValidThreadRecord`, `isValidCharacterRecord`, `isValidInstanceMeta`, `createEmptyPartition`, `mintUniqueMid`, `buildHead` | `src/persistence/chat-record-codec.ts` | ID 校验、JSON 存档结构完整性校验、稳定 `mid` 铸造与 `HostHead` 构造 |
 | 底层 Store 工厂 | `createJsonChatStore`, `createSqliteLedgerStore`, `createIndexSyncService`, `createConsistencyCoordinator`, `readBranchSyncFromDb`, `readWatermarkFromDb` | `json-chat-store.ts` / `sqlite-ledger-store.ts` / `index-sync.ts` / `coordinator.ts` | 仅在编写自定义集成测试或扩展持久化组件时使用；业务代码应通过 `createPersistenceFacade` 访问 |
 | 变更与错误工厂 | `assertExpectedCas`, `applyEditMutation`, `applyRegenerateMutation`, `applyTruncateMutation`, `applyResetMutation`, `PersistenceError`, `persistenceError(code, msg, cause?)` | `chat-mutations.ts` / `types.ts` | 分区 CAS 校验、4 类改史/重置原语、标准持久化异常构造 |
-| 跨宿主凭证与状态机 | `issueSessionWatchToken`, `readSessionWatchRegistry`, `getUnboundRegistryEntries`, `bindSessionWatchTokens`, `matchSessionWatchTokens`, `hostWatchStateExists`, `readHostWatchState`, `saveHostWatchState`, `registerPendingWatch`, `confirmPendingWatch`, `rejectOrIgnoreWatch`, `advanceWatchCursor`, `resetWatchEntryForTruncation`, `archiveMissingWatchEntry` | `src/persistence/session-watch.ts` | 签发 `wm_<hex>` 唯一凭证并维护 `session-watch-registry.json`（含 `boundFilePath?`、`0o600`、上限裁剪、`SAFE_MODE=1` 拒写）与支持分游标文件名的两阶段状态机（`pending` → `confirmed` / `ignored` / `rejected`）及冷启动基线 |
-| 滑动窗口与向前扩读 | `readSlidingWindow`, `expandWindowLookback`, `scanFileForRegistryTokens`, `pollWatchedFile`, `pollHostWatchBatch` | `src/persistence/host-digest-window.ts` | 元数据快检、UTF-8 与换行对齐的重叠滑动窗口（`overlapContext` + `deltaChunk`）、按需向前扩读、单次 5 文件限额、文件截断重置及 `ENOENT` 归档跳过 |
-| 后台整理 CLI | `collectCandidateLogFiles`, `collectCandidateLogFileStats`, `runHostDigestScan`, `runHostDigestCommit` | `src/persistence/host-digest-cli.ts` | 为宿主独立定时任务提供零全目录扫描、未绑定凭证 `mtime` 窄发现、冷启动 24 小时基线、逐文件原子落盘与 `scan` / `lookback` / `commit`（支持 `--cursor-file`） |
+| 跨宿主凭证与状态机 | `issueSessionWatchToken`, `readSessionWatchRegistry`, `getUnboundRegistryEntries`, `bindSessionWatchTokens`, `matchSessionWatchTokens`, `hostWatchStateExists`, `readHostWatchState`, `saveHostWatchState`, `evaluateAndClaimDigestDue`, `commitDigestCursorBatch`, `registerPendingWatch`, `confirmPendingWatch`, `rejectOrIgnoreWatch`, `advanceWatchCursor`, `resetWatchEntryForTruncation`, `archiveMissingWatchEntry` | `src/persistence/session-watch.ts` | 签发 `wm_<hex>` 唯一凭证并维护 `session-watch-registry.json`（含 `boundFilePath?`、`0o600`、`SAFE_MODE=1` 拒写）、24 小时现实时间戳信号与冷却锁（`evaluateAndClaimDigestDue`）、原子批量提交游标（`commitDigestCursorBatch`）与两阶段状态机 |
+| 滑动窗口与向前扩读 | `readSlidingWindow`, `expandWindowLookback`, `scanFileForRegistryTokens`, `pollWatchedFile`, `pollHostWatchBatch` | `src/persistence/host-digest-window.ts` | 元数据快检、UTF-8 与换行对齐的重叠滑动窗口（`overlapContext` + `deltaChunk`）、按需向前扩读、默认每批 5 个活跃文件、文件截断重置及 `ENOENT` 归档跳过 |
+| 后台增量扫描辅助 | `collectCandidateLogFiles`, `collectCandidateLogFileStats`, `runHostDigestScan`, `runHostDigestCommit` | `src/persistence/host-digest-cli.ts` | 供 `fetch_pending_digest` 复用的零全目录扫描、未绑定凭证 `mtime` 窄发现与冷启动 24 小时基线辅助 |
+| 脱敏操作日志 | `appendDbOpLog` | `src/persistence/db-op-log.ts` | 写入 `<DATA_DIR>/logs/db-ops.jsonl`（`0o600`、超 2 MB 轮转 `.1`、`SAFE_MODE=1` 不落盘、静默容错） |
 
 ## 五、标准错误码与关键约束速查
 
@@ -211,7 +221,7 @@
 2. **视点默认与容量保护**：`recall_context` 默认 `subject='cat'` 防止陪伴开场误读仅用户知情内容，后台查证显式传 `subject='user'`。容量竞争中，显式 `pin` 与重要活跃约定绕过 `REPLACEMENT_DELTA`（`0.2`），`coverageKey` 按 `(branchId, subject, coverageKey)` 隔离；普通换入使用净收益门槛（`REPLACEMENT_DELTA = 0.2`）；硬保护项（显式 `pin` 或重要活跃约定）满容时绕过该门槛，优先换出损失最小的可移出普通核心；若全池 $K$ 个名额均受保护，新事项仍存入 `archived_history` 并在回执返回 `full_all_protected`。
 3. **L0–L3 多级读取与极限一致性**：
    - **L0 必装层**：按 **称呼（`name`） > 角色核心设定（`roleCore`，受预算保护） > 硬边界（`boundary`） > 活跃约定（`active commitment`）** 装配，临界预算下做整段精确复验；`missingRequiredMemoryIds` 严格依据最终交付结果计算。
-   - **L1 热缓存**：空查询默认节点上限 `maxCandidates = 200`，默认展开至多 **25 条**高优先级核心事项；显式传入 `maxCandidates: 200` 可全量展开 $K=100$。
+   - **L1 热缓存**：空查询默认节点上限 `maxCandidates = 200`，默认展开至多 **25 条**高优先级核心事项；显式传入 `maxCandidates: 200` 可解除 25 条限制，仍受节点和 Token 预算约束。
    - **L2 紧凑主题目录**：超出 L1 的可见核心事项提炼为 `l2Topics`（渲染为 `【其他已记话题（聊到时可查史）】`），预算紧张时先砍目录保人设，绝不泄露猫未知、抑制、退档、失效或 `never_agreed` 的话题。
    - **L3 主动查史与极限回退**：带 `query` 查史（默认 `2048` Token）即使命中完整闭包也最高返回 `sufficient_approx` 并附边界提示；极端小预算回退时同步清空结构化字段，保持 `renderedContext` 与 JSON 返回完全一致。
 

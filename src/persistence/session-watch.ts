@@ -16,6 +16,7 @@ import { persistenceError } from './types.ts';
 
 export const SESSION_WATCH_REGISTRY_FILENAME = 'session-watch-registry.json';
 export const HOST_DIGEST_CURSOR_FILENAME = 'host-digest-cursor.json';
+export const DIGEST_SOURCES_FILENAME = 'digest-sources.json';
 export const SESSION_MATCH_TOKEN_PREFIX = 'wm_';
 export const DEFAULT_REGISTRY_MAX_ENTRIES = 200;
 export const DEFAULT_REGISTRY_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
@@ -23,6 +24,18 @@ export const DEFAULT_ARCHIVED_MISSING_CAP = 200;
 export const DEFAULT_BASELINE_SKIPPED_CAP = 500;
 export const DEFAULT_COLD_START_WINDOW_MS = 24 * 60 * 60 * 1000;
 export const DEFAULT_TOKEN_CLOCK_TOLERANCE_MS = 60_000;
+export const DEFAULT_DIGEST_INTERVAL_HOURS = 24;
+export const DEFAULT_DIGEST_COOLDOWN_MS = 15 * 60 * 1000;
+export const DIGEST_SUBAGENT_MARKERS = [
+  'fetch_pending_digest',
+  'commit_digest_cursor',
+  'write-memory-digest',
+] as const;
+
+export function containsDigestSubagentSignature(text: string): boolean {
+  if (!text) return false;
+  return DIGEST_SUBAGENT_MARKERS.some((marker) => text.includes(marker));
+}
 
 const TOKEN_BYTES = 16;
 const TOKEN_EXACT_PATTERN = /^wm_[0-9a-f]{24,64}$/;
@@ -88,6 +101,8 @@ export interface HostWatchState {
   files: Record<string, HostWatchEntry>;
   archivedMissing?: ArchivedMissingWatchEntry[];
   baseline?: HostColdStartBaseline;
+  lastDigestAt?: string;
+  digestCooldownUntil?: string;
   updatedAt: string;
 }
 
@@ -106,6 +121,8 @@ export interface IssueSessionWatchTokenOptions {
 export interface ReadRegistryOptions {
   nowMs?: number;
   maxAgeMs?: number;
+  targetFilePath?: string;
+  claimedTokenFiles?: ReadonlyMap<string, string>;
 }
 
 export interface RegisterPendingWatchInput {
@@ -279,6 +296,133 @@ export function getHostDigestCursorPath(
   return join(resolve(dataDir), trimmed);
 }
 
+export interface DigestSourceEntry {
+  host: string;
+  logDir: string;
+  updatedAt: string;
+}
+
+export function getDigestSourcesPath(dataDir: string): string {
+  return join(resolve(dataDir), DIGEST_SOURCES_FILENAME);
+}
+
+function sameSourceDir(a: string, b: string): boolean {
+  const normA = resolve(a);
+  const normB = resolve(b);
+  return process.platform === 'win32' ? normA.toLowerCase() === normB.toLowerCase() : normA === normB;
+}
+
+function parseDigestSourcesPayload(raw: unknown): DigestSourceEntry[] {
+  const list = Array.isArray(raw)
+    ? raw
+    : raw && typeof raw === 'object' && Array.isArray((raw as { sources?: unknown }).sources)
+      ? (raw as { sources: unknown[] }).sources
+      : null;
+  if (!list) return [];
+
+  const deduped: DigestSourceEntry[] = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.host !== 'string' || typeof obj.logDir !== 'string') continue;
+    const host = obj.host.trim().toLowerCase();
+    const rawDir = obj.logDir.trim();
+    if (!host || !rawDir) continue;
+    const logDir = resolve(rawDir);
+    const updatedAt =
+      typeof obj.updatedAt === 'string' && Number.isFinite(Date.parse(obj.updatedAt))
+        ? obj.updatedAt
+        : new Date(0).toISOString();
+
+    const idx = deduped.findIndex((existing) => existing.host === host && sameSourceDir(existing.logDir, logDir));
+    if (idx === -1) {
+      deduped.push({ host, logDir, updatedAt });
+    } else if (Date.parse(updatedAt) >= Date.parse(deduped[idx].updatedAt)) {
+      deduped[idx] = { host, logDir, updatedAt };
+    }
+  }
+  return deduped;
+}
+
+/**
+ * Reads registered host log directories from `<DATA_DIR>/digest-sources.json` without writing.
+ */
+export async function readDigestSources(dataDir: string): Promise<DigestSourceEntry[]> {
+  const sourcesPath = getDigestSourcesPath(dataDir);
+  const raw = await readJsonFile<unknown>(sourcesPath);
+  if (raw === undefined) return [];
+  return parseDigestSourcesPayload(raw);
+}
+
+/**
+ * Deduplicates and atomically registers `{ host, logDir, updatedAt }` into `<DATA_DIR>/digest-sources.json` (`0o600`).
+ * Performs zero writes when `SAFE_MODE=1` or inputs are empty.
+ */
+export async function registerDigestSource(options: {
+  dataDir: string;
+  host: string;
+  logDir: string;
+  safeMode?: boolean;
+  nowMs?: number;
+  signal?: AbortSignal;
+}): Promise<DigestSourceEntry[]> {
+  if (isSafeModeEnabled(options.safeMode)) return [];
+  const host = options.host?.trim().toLowerCase();
+  const rawDir = options.logDir?.trim();
+  if (!options.dataDir?.trim() || !host || !rawDir) return [];
+
+  const logDir = resolve(rawDir);
+  const nowIso = new Date(options.nowMs ?? Date.now()).toISOString();
+  const sourcesPath = getDigestSourcesPath(options.dataDir);
+
+  return withAuxFileLock(
+    options.dataDir,
+    `${DIGEST_SOURCES_FILENAME}.lock`,
+    async () => {
+      if (isSafeModeEnabled(options.safeMode)) return [];
+      options.signal?.throwIfAborted();
+      const raw = await readJsonFile<unknown>(sourcesPath);
+      const existing = raw === undefined ? [] : parseDigestSourcesPayload(raw);
+      const nextEntry: DigestSourceEntry = { host, logDir, updatedAt: nowIso };
+      const idx = existing.findIndex((item) => item.host === host && sameSourceDir(item.logDir, logDir));
+      const merged =
+        idx === -1
+          ? [...existing, nextEntry]
+          : existing.map((item, i) => (i === idx ? nextEntry : item));
+
+      await atomicWriteJson(sourcesPath, merged, { signal: options.signal, pretty: true });
+      return merged;
+    },
+    options.signal,
+  );
+}
+
+/**
+ * Resolves registered host log directories that currently exist on disk as non-symlink directories,
+ * gracefully skipping missing or inaccessible paths.
+ */
+export async function resolveExistingDigestSources(
+  dataDir: string,
+  filterHost?: string,
+): Promise<Array<{ host: string; dir: string }>> {
+  const entries = await readDigestSources(dataDir);
+  const normalizedFilter = filterHost?.trim().toLowerCase();
+  const result: Array<{ host: string; dir: string }> = [];
+
+  for (const entry of entries) {
+    if (normalizedFilter && entry.host !== normalizedFilter) continue;
+    try {
+      const stat = await retryOnTransientFsError(() => lstat(entry.logDir));
+      if (!stat.isSymbolicLink() && stat.isDirectory()) {
+        result.push({ host: entry.host, dir: entry.logDir });
+      }
+    } catch {
+      // Gracefully skip missing or inaccessible host log directories.
+    }
+  }
+  return result;
+}
+
 function isValidRegistryEntry(raw: unknown): raw is SessionWatchRegistryEntry {
   if (!raw || typeof raw !== 'object') return false;
   const obj = raw as Record<string, unknown>;
@@ -445,7 +589,7 @@ export async function bindSessionWatchTokens(
 
   const bindingMap = new Map<string, string>();
   for (const item of bindings) {
-    if (isValidSessionMatchToken(item.token) && item.filePath.trim()) {
+    if (isValidSessionMatchToken(item.token) && item.filePath.trim() && !bindingMap.has(item.token)) {
       bindingMap.set(item.token, resolve(item.filePath));
     }
   }
@@ -474,7 +618,7 @@ export async function bindSessionWatchTokens(
       let updatedCount = 0;
       const nextEntries = active.map((entry) => {
         const bound = bindingMap.get(entry.token);
-        if (!bound || entry.boundFilePath === bound) return entry;
+        if (!bound || entry.boundFilePath) return entry;
         updatedCount++;
         return { ...entry, boundFilePath: bound };
       });
@@ -510,8 +654,14 @@ export function matchSessionWatchTokens(
   });
   if (active.length === 0 || !text) return [];
 
+  const normalizedTarget = options.targetFilePath ? resolve(options.targetFilePath) : undefined;
   const byToken = new Map<string, SessionWatchRegistryEntry>();
   for (const entry of active) {
+    if (normalizedTarget) {
+      if (entry.boundFilePath && resolve(entry.boundFilePath) !== normalizedTarget) continue;
+      const claimed = options.claimedTokenFiles?.get(entry.token);
+      if (claimed && resolve(claimed) !== normalizedTarget) continue;
+    }
     byToken.set(entry.token, entry);
   }
 
@@ -543,6 +693,33 @@ export function findLatestSessionWatchMatch(
 
 export function normalizeWatchPath(filePath: string): string {
   return resolve(filePath);
+}
+
+/**
+ * Collects `token -> normalized filePath` claims across registry bindings, tracked files, and archived missing entries.
+ */
+export function collectClaimedTokenFiles(
+  registry: SessionWatchRegistry | readonly SessionWatchRegistryEntry[],
+  state?: Pick<HostWatchState, 'files' | 'archivedMissing'>,
+): Map<string, string> {
+  const claimed = new Map<string, string>();
+  const entries = Array.isArray(registry) ? registry : (registry as SessionWatchRegistry).entries;
+  for (const regEntry of entries) {
+    if (regEntry.boundFilePath) {
+      claimed.set(regEntry.token, normalizeWatchPath(regEntry.boundFilePath));
+    }
+  }
+  if (state) {
+    for (const watchEntry of Object.values(state.files)) {
+      claimed.set(watchEntry.matchedToken, normalizeWatchPath(watchEntry.filePath));
+    }
+    for (const archivedEntry of state.archivedMissing ?? []) {
+      if (!claimed.has(archivedEntry.matchedToken)) {
+        claimed.set(archivedEntry.matchedToken, normalizeWatchPath(archivedEntry.filePath));
+      }
+    }
+  }
+  return claimed;
 }
 
 export function createEmptyHostWatchState(nowMs = Date.now()): HostWatchState {
@@ -664,13 +841,46 @@ export async function readHostWatchState(
     ? obj.archivedMissing.filter(isValidArchivedMissingEntry).slice(-DEFAULT_ARCHIVED_MISSING_CAP)
     : undefined;
   const baseline = isValidColdStartBaseline(obj.baseline) ? obj.baseline : undefined;
+  const lastDigestAt =
+    typeof obj.lastDigestAt === 'string' && Number.isFinite(Date.parse(obj.lastDigestAt))
+      ? obj.lastDigestAt
+      : undefined;
+  const digestCooldownUntil =
+    typeof obj.digestCooldownUntil === 'string' && Number.isFinite(Date.parse(obj.digestCooldownUntil))
+      ? obj.digestCooldownUntil
+      : undefined;
 
   return {
     schemaVersion: 1,
     files,
     ...(archivedMissing && archivedMissing.length > 0 ? { archivedMissing } : {}),
     ...(baseline ? { baseline } : {}),
+    ...(lastDigestAt ? { lastDigestAt } : {}),
+    ...(digestCooldownUntil ? { digestCooldownUntil } : {}),
     updatedAt: typeof obj.updatedAt === 'string' ? obj.updatedAt : new Date(nowMs).toISOString(),
+  };
+}
+
+function normalizeHostWatchPayload(state: HostWatchState, nowIso: string): HostWatchState {
+  return {
+    schemaVersion: 1,
+    files: state.files,
+    ...(state.archivedMissing && state.archivedMissing.length > 0
+      ? { archivedMissing: state.archivedMissing.slice(-DEFAULT_ARCHIVED_MISSING_CAP) }
+      : {}),
+    ...(state.baseline
+      ? {
+          baseline: {
+            ...state.baseline,
+            ...(state.baseline.skippedFiles
+              ? { skippedFiles: state.baseline.skippedFiles.slice(-DEFAULT_BASELINE_SKIPPED_CAP) }
+              : {}),
+          },
+        }
+      : {}),
+    ...(state.lastDigestAt ? { lastDigestAt: state.lastDigestAt } : {}),
+    ...(state.digestCooldownUntil ? { digestCooldownUntil: state.digestCooldownUntil } : {}),
+    updatedAt: state.updatedAt || nowIso,
   };
 }
 
@@ -687,24 +897,7 @@ export async function saveHostWatchState(
   const cursorFileName = options.cursorFileName ?? HOST_DIGEST_CURSOR_FILENAME;
   const cursorPath = getHostDigestCursorPath(dataDir, cursorFileName);
   const nowIso = new Date(options.nowMs ?? Date.now()).toISOString();
-  const payload: HostWatchState = {
-    schemaVersion: 1,
-    files: state.files,
-    ...(state.archivedMissing && state.archivedMissing.length > 0
-      ? { archivedMissing: state.archivedMissing.slice(-DEFAULT_ARCHIVED_MISSING_CAP) }
-      : {}),
-    ...(state.baseline
-      ? {
-          baseline: {
-            ...state.baseline,
-            ...(state.baseline.skippedFiles
-              ? { skippedFiles: state.baseline.skippedFiles.slice(-DEFAULT_BASELINE_SKIPPED_CAP) }
-              : {}),
-          },
-        }
-      : {}),
-    updatedAt: state.updatedAt || nowIso,
-  };
+  const payload = normalizeHostWatchPayload(state, nowIso);
   await withAuxFileLock(
     dataDir,
     `${cursorFileName}.lock`,
@@ -714,6 +907,302 @@ export async function saveHostWatchState(
     },
     options.signal,
   );
+}
+
+export function resolveDigestIntervalMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.WRITE_DIGEST_INTERVAL_HOURS?.trim();
+  if (raw) {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed > 0) {
+      return parsed * 60 * 60 * 1000;
+    }
+  }
+  return DEFAULT_DIGEST_INTERVAL_HOURS * 60 * 60 * 1000;
+}
+
+/**
+ * Checks whether a 24h (or `WRITE_DIGEST_INTERVAL_HOURS`) digest is due and atomically claims
+ * a re-entrancy cooldown timestamp in `<DATA_DIR>/host-digest-cursor.json`. Never writes in safe mode.
+ */
+export async function evaluateAndClaimDigestDue(options: {
+  dataDir: string;
+  safeMode?: boolean;
+  nowMs?: number;
+  intervalMs?: number;
+  cooldownMs?: number;
+  cursorFileName?: string;
+  signal?: AbortSignal;
+}): Promise<boolean> {
+  if (isSafeModeEnabled(options.safeMode)) return false;
+  const cursorFileName = options.cursorFileName ?? HOST_DIGEST_CURSOR_FILENAME;
+  const cursorPath = getHostDigestCursorPath(options.dataDir, cursorFileName);
+  const nowMs = options.nowMs ?? Date.now();
+  const intervalMs = options.intervalMs ?? resolveDigestIntervalMs();
+  const cooldownMs = options.cooldownMs ?? DEFAULT_DIGEST_COOLDOWN_MS;
+
+  return withAuxFileLock(
+    options.dataDir,
+    `${cursorFileName}.lock`,
+    async () => {
+      if (isSafeModeEnabled(options.safeMode)) return false;
+      options.signal?.throwIfAborted();
+      const state = await readHostWatchState(options.dataDir, nowMs, cursorFileName);
+
+      if (state.digestCooldownUntil) {
+        const cooldownMsAt = Date.parse(state.digestCooldownUntil);
+        if (Number.isFinite(cooldownMsAt) && cooldownMsAt > nowMs) {
+          return false;
+        }
+      }
+
+      if (state.lastDigestAt) {
+        const lastMs = Date.parse(state.lastDigestAt);
+        if (Number.isFinite(lastMs) && nowMs - lastMs < intervalMs) {
+          return false;
+        }
+      }
+
+      const nowIso = new Date(nowMs).toISOString();
+      state.digestCooldownUntil = new Date(nowMs + cooldownMs).toISOString();
+      state.updatedAt = nowIso;
+      await atomicWriteJson(cursorPath, normalizeHostWatchPayload(state, nowIso), {
+        signal: options.signal,
+        pretty: true,
+      });
+      return true;
+    },
+    options.signal,
+  );
+}
+
+export interface DigestCursorFileUpdate {
+  filePath: string;
+  decision:
+    | 'pending'
+    | 'confirm'
+    | 'advance'
+    | 'ignore'
+    | 'reject'
+    | 'archive_missing'
+    | 'reset_truncated';
+  nextOffset?: number;
+  size?: number;
+  mtimeMs?: number;
+  host?: string;
+  characterId?: string;
+  threadId?: string;
+  partitionId?: string;
+  expectedToken?: string;
+  pendingSnippetHash?: string;
+  reason?: string;
+}
+
+export interface CommitDigestCursorBatchInput {
+  dataDir: string;
+  cursorFileName?: string;
+  updates?: readonly DigestCursorFileUpdate[];
+  baseline?: { cutoffMs: number; skippedCount: number };
+  markDigestComplete?: boolean;
+  clearCooldown?: boolean;
+  nowMs?: number;
+  safeMode?: boolean;
+  signal?: AbortSignal;
+}
+
+export interface CommitDigestCursorBatchResult {
+  status: 'ok';
+  lastDigestAt?: string;
+  updatedCount: number;
+  archivedMissingCount: number;
+  results: Array<{ filePath: string; decision: string; status: string; reason?: string }>;
+}
+
+/**
+ * Atomically updates `<DATA_DIR>/host-digest-cursor.json` (`lastDigestAt`, file cursors,
+ * two-stage statuses, missing-file cleanup) and binds matched tokens in `session-watch-registry.json`.
+ */
+export async function commitDigestCursorBatch(
+  input: CommitDigestCursorBatchInput,
+): Promise<CommitDigestCursorBatchResult> {
+  assertWritableInSafeMode(input.safeMode);
+  const cursorFileName = input.cursorFileName ?? HOST_DIGEST_CURSOR_FILENAME;
+  const cursorPath = getHostDigestCursorPath(input.dataDir, cursorFileName);
+  const nowMs = input.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const pendingBindings: Array<{ token: string; filePath: string }> = [];
+  const results: CommitDigestCursorBatchResult['results'] = [];
+  let updatedCount = 0;
+  let archivedMissingCount = 0;
+  let finalLastDigestAt: string | undefined;
+
+  await withAuxFileLock(
+    input.dataDir,
+    `${cursorFileName}.lock`,
+    async () => {
+      assertWritableInSafeMode(input.safeMode);
+      input.signal?.throwIfAborted();
+      const [state, registry] = await Promise.all([
+        readHostWatchState(input.dataDir, nowMs, cursorFileName),
+        readSessionWatchRegistry(input.dataDir, { nowMs }).catch(() => ({
+          schemaVersion: 1 as const,
+          entries: [] as SessionWatchRegistryEntry[],
+          updatedAt: nowIso,
+        })),
+      ]);
+      const claimedTokens = collectClaimedTokenFiles(registry, state);
+
+      if (input.baseline && !state.baseline) {
+        state.baseline = {
+          establishedAt: nowIso,
+          cutoffMs: input.baseline.cutoffMs,
+          skippedCount: input.baseline.skippedCount,
+        };
+      }
+
+      for (const item of input.updates ?? []) {
+        const filePath = normalizeWatchPath(item.filePath);
+        if (item.decision === 'pending') {
+          if (!item.expectedToken || !item.characterId || !item.threadId) {
+            throw persistenceError(
+              'INVALID_INPUT',
+              'pending update requires expectedToken, characterId, and threadId.',
+            );
+          }
+          const alreadyClaimedBy = claimedTokens.get(item.expectedToken);
+          if (alreadyClaimedBy && alreadyClaimedBy !== filePath) {
+            results.push({
+              filePath,
+              decision: item.decision,
+              status: 'rejected',
+              reason: 'token_already_bound',
+            });
+            continue;
+          }
+          claimedTokens.set(item.expectedToken, filePath);
+          const entry = registerPendingWatch(state, {
+            filePath,
+            host: item.host ?? 'host',
+            characterId: item.characterId,
+            threadId: item.threadId,
+            partitionId: item.partitionId,
+            matchedToken: item.expectedToken,
+            byteOffset: item.nextOffset ?? 0,
+            lastSize: item.size ?? 0,
+            lastMtimeMs: item.mtimeMs ?? 0,
+            pendingSnippetHash: item.pendingSnippetHash ?? '',
+            nowMs,
+          });
+          pendingBindings.push({ token: entry.matchedToken, filePath });
+          updatedCount++;
+          results.push({ filePath, decision: item.decision, status: 'ok' });
+        } else if (item.decision === 'confirm') {
+          const res = confirmPendingWatch(state, filePath, {
+            expectedToken: item.expectedToken,
+            characterId: item.characterId,
+            threadId: item.threadId,
+            byteOffset: item.nextOffset,
+            lastSize: item.size,
+            lastMtimeMs: item.mtimeMs,
+            nowMs,
+          });
+          if (!res.ok) {
+            results.push({ filePath, decision: item.decision, status: 'rejected', reason: res.reason });
+          } else {
+            pendingBindings.push({ token: res.entry.matchedToken, filePath });
+            updatedCount++;
+            results.push({ filePath, decision: item.decision, status: 'ok' });
+          }
+        } else if (item.decision === 'advance') {
+          const entry = advanceWatchCursor(state, filePath, {
+            byteOffset: item.nextOffset ?? 0,
+            lastSize: item.size ?? 0,
+            lastMtimeMs: item.mtimeMs ?? 0,
+            nowMs,
+          });
+          if (!entry) {
+            results.push({ filePath, decision: item.decision, status: 'not_found' });
+          } else {
+            pendingBindings.push({ token: entry.matchedToken, filePath });
+            updatedCount++;
+            results.push({ filePath, decision: item.decision, status: 'ok' });
+          }
+        } else if (item.decision === 'ignore' || item.decision === 'reject') {
+          const entry = rejectOrIgnoreWatch(state, filePath, {
+            status: item.decision === 'ignore' ? 'ignored' : 'rejected',
+            reason: item.reason,
+            byteOffset: item.nextOffset,
+            lastSize: item.size,
+            lastMtimeMs: item.mtimeMs,
+            nowMs,
+          });
+          if (!entry) {
+            results.push({ filePath, decision: item.decision, status: 'not_found' });
+          } else {
+            pendingBindings.push({ token: entry.matchedToken, filePath });
+            updatedCount++;
+            results.push({ filePath, decision: item.decision, status: 'ok' });
+          }
+        } else if (item.decision === 'archive_missing') {
+          const archived = archiveMissingWatchEntry(state, filePath, nowMs);
+          if (!archived) {
+            results.push({ filePath, decision: item.decision, status: 'not_found' });
+          } else {
+            archivedMissingCount++;
+            results.push({ filePath, decision: item.decision, status: 'ok' });
+          }
+        } else {
+          const resetEntry = resetWatchEntryForTruncation(state, filePath, {
+            lastSize: item.size ?? 0,
+            lastMtimeMs: item.mtimeMs ?? 0,
+            matchedToken: item.expectedToken,
+            characterId: item.characterId,
+            threadId: item.threadId,
+            partitionId: item.partitionId,
+            pendingSnippetHash: item.pendingSnippetHash,
+            nowMs,
+          });
+          if (!resetEntry) {
+            results.push({ filePath, decision: item.decision, status: 'not_found' });
+          } else {
+            updatedCount++;
+            results.push({ filePath, decision: item.decision, status: 'ok' });
+          }
+        }
+      }
+
+      if (input.markDigestComplete !== false) {
+        state.lastDigestAt = nowIso;
+        delete state.digestCooldownUntil;
+      } else if (input.clearCooldown) {
+        delete state.digestCooldownUntil;
+      }
+
+      state.updatedAt = nowIso;
+      finalLastDigestAt = state.lastDigestAt;
+      await atomicWriteJson(cursorPath, normalizeHostWatchPayload(state, nowIso), {
+        signal: input.signal,
+        pretty: true,
+      });
+    },
+    input.signal,
+  );
+
+  if (pendingBindings.length > 0) {
+    await bindSessionWatchTokens(input.dataDir, pendingBindings, {
+      safeMode: input.safeMode,
+      nowMs,
+      signal: input.signal,
+    });
+  }
+
+  return {
+    status: 'ok',
+    ...(finalLastDigestAt ? { lastDigestAt: finalLastDigestAt } : {}),
+    updatedCount,
+    archivedMissingCount,
+    results,
+  };
 }
 
 export function computeSnippetHash(snippet: string): string {

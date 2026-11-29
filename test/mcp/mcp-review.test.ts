@@ -46,6 +46,7 @@ test('B10 safe mode denies all MCP writes before changing storage', async (t) =>
       ['propose_memory', { ...scope, requestId: 'safe-mode-record', anchorText: quote, proposals: [proposal('record', quote)] }],
       ['manage_thread', { ...scope, action: 'reset', ...headCas(oldHead) }],
       ['manage_thread', { characterId: scope.characterId, threadId: 'blocked-thread', action: 'create', name: '新分线' }],
+      ['commit_digest_cursor', { markDigestComplete: true, updates: [] }],
     ] as const) {
       const error = requireToolError(await client.call(name, args));
       assert.equal(error.code, 'AUTH_REVOKED');
@@ -246,8 +247,9 @@ test('create_character creates fenced character matching CharacterSummarySchema 
     await client.connect();
     const status = GetRuntimeStatusOutputSchema.parse(requireToolResult(await client.call('get_runtime_status')));
     const expected = [
-      'create_character', 'get_character', 'get_runtime_status', 'import_character_card',
-      'list_characters', 'manage_thread', 'propose_memory', 'recall_context',
+      'commit_digest_cursor', 'create_character', 'fetch_pending_digest', 'get_character',
+      'get_runtime_status', 'import_character_card', 'list_characters', 'manage_thread',
+      'propose_memory', 'recall_context',
     ];
     assert.deepEqual([...status.capabilities].sort(), expected);
     client.stdin.write(wireFrames([{ jsonrpc: '2.0', id: 100, method: 'tools/list', params: {} }]));

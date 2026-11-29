@@ -259,7 +259,7 @@ test('Agent E2E clean opening, host-only turns, background proposal and reset ac
   const root = await withTempDirectory(t);
   const characterId = 'host-cat';
   const status = GetRuntimeStatusOutputSchema.parse(await runTool(root, 'get_runtime_status', {}));
-  assert.equal(status.capabilities.length, 8);
+  assert.equal(status.capabilities.length, 10);
   await runTool(root, 'create_character', {
     characterId, name: '糯米', description: '窗边晒太阳的布偶猫',
   });

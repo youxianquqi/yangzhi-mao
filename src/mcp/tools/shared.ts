@@ -14,7 +14,13 @@ import type {
   ThreadRecord,
 } from '../../persistence/types.ts';
 import type { MemoryCore } from '../../memory/types.ts';
-import { McpToolError, toMcpToolErrorResult } from '../errors.ts';
+import {
+  appendDbOpLog,
+  type DbOpMode,
+  type DbOpName,
+  type DbOpSummary,
+} from '../../persistence/db-op-log.ts';
+import { McpToolError, toMcpToolErrorResult, toStructuredError } from '../errors.ts';
 
 export interface InFlightTracker {
   isShuttingDown(): boolean;
@@ -92,11 +98,22 @@ export interface RegisterToolsContext {
   dataDir?: string;
   tracker?: InFlightTracker;
   shutdownSignal?: AbortSignal;
+  ensureDigestSourcesReady?: () => Promise<void>;
+}
+
+export interface ToolAuditContext {
+  op: DbOpName;
+  mode: DbOpMode;
+  clientSource: string;
+  characterId?: string;
+  branchId?: string;
+  summary?: DbOpSummary;
 }
 
 export type ToolExecutor = <T extends Record<string, unknown>>(
   fn: (signal: AbortSignal | undefined) => Promise<T>,
   requestSignal?: AbortSignal,
+  audit?: ToolAuditContext,
 ) => Promise<CallToolResult>;
 
 export interface RegisterDomainToolsContext extends RegisterToolsContext {
@@ -116,16 +133,41 @@ function toolSuccess<T extends Record<string, unknown>>(payload: T): CallToolRes
 }
 
 /**
- * Creates a shared execution wrapper handling abort signals, shutdown tracking, and sanitized errors.
+ * Creates a shared execution wrapper handling abort signals, shutdown tracking, sanitized errors, and op logging.
  */
 export function createToolExecutor(
   tracker?: InFlightTracker,
   shutdownSignal?: AbortSignal,
+  logOptions?: { dataDir?: string; safeMode?: boolean },
 ): ToolExecutor {
+  async function logToolOp(
+    audit: ToolAuditContext | undefined,
+    startedAt: number,
+    ok: boolean,
+    errorCode?: string,
+  ): Promise<void> {
+    if (!audit || !logOptions?.dataDir || shutdownSignal?.aborted) return;
+    await appendDbOpLog({
+      dataDir: logOptions.dataDir,
+      safeMode: logOptions.safeMode,
+      clientSource: audit.clientSource,
+      op: audit.op,
+      mode: audit.mode,
+      characterId: audit.characterId,
+      branchId: audit.branchId,
+      durationMs: performance.now() - startedAt,
+      ok,
+      ...(audit.summary ? { summary: audit.summary } : {}),
+      ...(errorCode ? { errorCode } : {}),
+    });
+  }
+
   return async function executeTool<T extends Record<string, unknown>>(
     fn: (signal: AbortSignal | undefined) => Promise<T>,
     requestSignal?: AbortSignal,
+    audit?: ToolAuditContext,
   ): Promise<CallToolResult> {
+    const startedAt = performance.now();
     try {
       const signal =
         requestSignal && shutdownSignal
@@ -136,8 +178,11 @@ export function createToolExecutor(
         return fn(signal);
       };
       const payload = tracker ? await tracker.track(execute) : await execute();
+      await logToolOp(audit, startedAt, true);
       return toolSuccess(payload);
     } catch (error) {
+      const structured = toStructuredError(error);
+      await logToolOp(audit, startedAt, false, structured.code);
       return toMcpToolErrorResult(error);
     }
   };

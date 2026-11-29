@@ -4,6 +4,7 @@ import { McpToolError } from '../errors.ts';
 import { ManageThreadInputSchema, ManageThreadOutputSchema } from '../schemas.ts';
 import {
   type RegisterDomainToolsContext,
+  type ToolAuditContext,
   registerValidatedTool,
   requireWriteAuthorization,
   resolveClientSource,
@@ -32,11 +33,17 @@ export function registerThreadTools(ctx: RegisterDomainToolsContext): void {
         openWorldHint: false,
       },
     },
-    async (args, reqCtx) =>
-      executeTool(async (signal) => {
+    async (args, reqCtx) => {
+      const clientSource = resolveClientSource(server, reqCtx);
+      const charId = args.characterId.toLowerCase();
+      const audit: ToolAuditContext = {
+        op: 'manage_thread',
+        mode: 'write',
+        clientSource,
+        characterId: charId,
+      };
+      return executeTool(async (signal) => {
         requireWriteAuthorization(safeMode);
-        const clientSource = resolveClientSource(server, reqCtx);
-        const charId = args.characterId.toLowerCase();
 
         if (args.action === 'create') {
           const requestedThreadId = args.threadId?.toLowerCase();
@@ -73,13 +80,16 @@ export function registerThreadTools(ctx: RegisterDomainToolsContext): void {
               ...(args.partitionId ? { activePartitionId: args.partitionId } : {}),
             });
             const partition = created.partitions[created.activePartitionId];
+            const branchId = formatBranchId(created.characterId, created.activePartitionId, created.id);
+            audit.branchId = branchId;
+            audit.summary = { action: 'create' };
             return {
               action: 'create' as const,
               characterId: created.characterId,
               threadId: created.id,
               partitionId: created.activePartitionId,
               name: created.name,
-              branchId: formatBranchId(created.characterId, created.activePartitionId, created.id),
+              branchId,
               generation: partition.generation,
               revisionSeq: partition.revisionSeq,
               revisionToken: partition.revisionToken,
@@ -92,6 +102,7 @@ export function registerThreadTools(ctx: RegisterDomainToolsContext): void {
         return facade.withFence({ threads: [targetThreadId] }, async () => {
           const scope = await resolveThreadScope(facade, charId, targetThreadId, args.partitionId);
           const branchId = formatBranchId(scope.characterId, scope.partitionId, scope.threadId);
+          audit.branchId = branchId;
           const head = await facade.chat.readHead(
             scope.characterId,
             scope.threadId,
@@ -169,6 +180,12 @@ export function registerThreadTools(ctx: RegisterDomainToolsContext): void {
             );
           }
 
+          audit.summary = {
+            action: 'reset',
+            invalidatedCount: reconciled.invalidatedExperienceIds.length,
+            preservedCount: reconciled.preservedIndependentIds.length,
+          };
+
           return {
             action: 'reset' as const,
             characterId: scope.characterId,
@@ -183,6 +200,7 @@ export function registerThreadTools(ctx: RegisterDomainToolsContext): void {
             preservedIndependentIds: reconciled.preservedIndependentIds,
           };
         });
-      }, reqCtx.mcpReq.signal),
+      }, reqCtx.mcpReq.signal, audit);
+    },
   );
 }

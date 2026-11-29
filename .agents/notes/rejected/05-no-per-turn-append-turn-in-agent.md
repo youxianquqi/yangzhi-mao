@@ -1,5 +1,7 @@
 # 否决记录 05：禁止外部 Agent 在前台每轮调用 `append_turn`
 
+> 历史决策：禁止逐轮写入仍有效；下文的定时整理方案与旧工具说明仅供追溯。当前注册工具见 [Agent API](../../../docs/api-reference.md)。
+
 - **状态**：Rejected（长期有效）
 - **背景**：在设计异步读写分离时，曾提出由外部 Agent 主聊窗口在每次生成角色回复后调用轻量 MCP 工具 `append_turn` 记录本轮 `userText` 与 `assistantText`，再由每 3 小时巡检拉取增量。
 - **否决结论**：**禁止外部 Agent 在前台陪聊中每轮调用 `append_turn`（或 `propose_memory`）；前台应保持纯文字零写工具秒回，由独立后台定时任务读取宿主本地聊天记录并批量 `propose_memory`**（`src/mcp/tools/digest.ts` 既有工具代码保留供有需要的程序化客户端使用，但伴侣 Skill 不采用该路径）。

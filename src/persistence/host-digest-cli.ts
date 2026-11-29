@@ -32,58 +32,77 @@ import {
 
 const DEFAULT_LOG_EXTENSIONS = new Set(['.jsonl', '.log', '.json']);
 const MAX_DISCOVERY_FILES = 500;
+const MAX_DISCOVERY_WALK_ENTRIES = 5000;
 const MAX_DISCOVERY_DEPTH = 6;
 
 export interface CandidateLogFileStat {
   filePath: string;
   size: number;
   mtimeMs: number;
+  birthtimeMs?: number;
+  host?: string;
+}
+
+export interface CollectCandidateLogOptions {
+  minMtimeMs?: number;
+  maxWalkEntries?: number;
 }
 
 export async function collectCandidateLogFileStats(
   roots: readonly string[],
   maxFiles = MAX_DISCOVERY_FILES,
+  options: CollectCandidateLogOptions = {},
 ): Promise<CandidateLogFileStat[]> {
   const results: CandidateLogFileStat[] = [];
+  const maxWalkEntries = Math.max(maxFiles, options.maxWalkEntries ?? MAX_DISCOVERY_WALK_ENTRIES);
+  let visited = 0;
 
   async function walk(target: string, depth: number): Promise<void> {
-    if (results.length >= maxFiles || depth > MAX_DISCOVERY_DEPTH) return;
+    if (visited >= maxWalkEntries || depth > MAX_DISCOVERY_DEPTH) return;
     let stat;
     try {
       stat = await lstat(target);
     } catch (cause) {
       if (isErrnoException(cause) && cause.code === 'ENOENT') return;
-      throw cause;
+      return;
     }
     if (stat.isSymbolicLink()) return;
     if (stat.isFile()) {
+      visited++;
       const ext = extname(target).toLowerCase();
-      if (!ext || DEFAULT_LOG_EXTENSIONS.has(ext)) {
+      if ((!ext || DEFAULT_LOG_EXTENSIONS.has(ext)) && (options.minMtimeMs === undefined || stat.mtimeMs >= options.minMtimeMs)) {
         results.push({
           filePath: resolve(target),
           size: stat.size,
           mtimeMs: stat.mtimeMs,
+          birthtimeMs: stat.birthtimeMs,
         });
       }
       return;
     }
     if (!stat.isDirectory()) return;
 
-    const entries = await readdir(target, { withFileTypes: true });
+    let entries;
+    try {
+      entries = await readdir(target, { withFileTypes: true });
+    } catch {
+      return;
+    }
     for (const entry of entries) {
-      if (results.length >= maxFiles) break;
+      if (visited >= maxWalkEntries) break;
       if (entry.isSymbolicLink()) continue;
       await walk(join(target, entry.name), depth + 1);
     }
   }
 
   for (const root of roots) {
-    if (results.length >= maxFiles) break;
+    if (visited >= maxWalkEntries) break;
     if (root.trim()) {
       await walk(resolve(root), 0);
     }
   }
-  return results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  results.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  return results.length > maxFiles ? results.slice(0, maxFiles) : results;
 }
 
 export async function collectCandidateLogFiles(
@@ -94,11 +113,17 @@ export async function collectCandidateLogFiles(
   return stats.map((item) => item.filePath);
 }
 
+export interface HostDigestSourceTarget {
+  host: string;
+  dir: string;
+}
+
 export interface HostDigestScanParams {
   dataDir: string;
-  host: string;
+  host?: string;
   files?: readonly string[];
   dirs?: readonly string[];
+  sources?: readonly HostDigestSourceTarget[];
   cursorFileName?: string;
   overlapBytes?: number;
   maxDeltaBytes?: number;
@@ -113,11 +138,17 @@ export async function runHostDigestScan(params: HostDigestScanParams) {
   const cursorFileName = params.cursorFileName ?? HOST_DIGEST_CURSOR_FILENAME;
   const maxFilesPerRun = params.maxFilesPerRun ?? DEFAULT_MAX_FILES_PER_RUN;
 
-  const isColdStart = !(await hostWatchStateExists(params.dataDir, cursorFileName));
+  const cursorExists = await hostWatchStateExists(params.dataDir, cursorFileName);
   const [registry, state] = await Promise.all([
     readSessionWatchRegistry(params.dataDir, { nowMs }),
     readHostWatchState(params.dataDir, nowMs, cursorFileName),
   ]);
+  const isColdStart =
+    !cursorExists ||
+    (!state.baseline &&
+      Object.keys(state.files).length === 0 &&
+      !state.lastDigestAt &&
+      state.digestCooldownUntil !== undefined);
   const unboundTokens = getUnboundRegistryEntries(registry, { nowMs });
 
   let directoryScanned = false;
@@ -136,12 +167,34 @@ export async function runHostDigestScan(params: HostDigestScanParams) {
       : coldStartCutoffMs
     : earliestUnboundMs;
 
+  const hostLabel = params.host?.trim() || 'host';
+  const hostByFile = new Map<string, string>();
+  const minDiscoveryMtimeMs = !isColdStart && effectiveCutoffMs !== undefined ? effectiveCutoffMs : undefined;
+
   // Zero full-directory scan: only inspect directories on cold start or when unbound tokens exist.
   if (isColdStart || unboundTokens.length > 0) {
     const discoveredStats: CandidateLogFileStat[] = [];
-    if (params.dirs && params.dirs.length > 0) {
+    if (params.sources && params.sources.length > 0) {
       directoryScanned = true;
-      discoveredStats.push(...(await collectCandidateLogFileStats(params.dirs)));
+      for (const source of params.sources) {
+        if (!source.dir.trim()) continue;
+        const sourceStats = await collectCandidateLogFileStats([source.dir], MAX_DISCOVERY_FILES, {
+          minMtimeMs: minDiscoveryMtimeMs,
+        });
+        for (const item of sourceStats) {
+          if (!hostByFile.has(item.filePath)) {
+            hostByFile.set(item.filePath, source.host);
+            discoveredStats.push({ ...item, host: source.host });
+          }
+        }
+      }
+    } else if (params.dirs && params.dirs.length > 0) {
+      directoryScanned = true;
+      discoveredStats.push(
+        ...(await collectCandidateLogFileStats(params.dirs, MAX_DISCOVERY_FILES, {
+          minMtimeMs: minDiscoveryMtimeMs,
+        })),
+      );
     }
     if (params.files && params.files.length > 0) {
       for (const file of params.files) {
@@ -151,7 +204,12 @@ export async function runHostDigestScan(params: HostDigestScanParams) {
         try {
           const stat = await lstat(resolved);
           if (!stat.isSymbolicLink() && stat.isFile()) {
-            discoveredStats.push({ filePath: resolved, size: stat.size, mtimeMs: stat.mtimeMs });
+            discoveredStats.push({
+              filePath: resolved,
+              size: stat.size,
+              mtimeMs: stat.mtimeMs,
+              birthtimeMs: stat.birthtimeMs,
+            });
           }
         } catch (cause) {
           if (!isErrnoException(cause) || cause.code !== 'ENOENT') throw cause;
@@ -159,6 +217,7 @@ export async function runHostDigestScan(params: HostDigestScanParams) {
       }
     }
 
+    const eligibleStats: CandidateLogFileStat[] = [];
     for (const item of discoveredStats) {
       if (state.files[item.filePath]) continue;
       if (effectiveCutoffMs !== undefined && item.mtimeMs < effectiveCutoffMs) {
@@ -171,8 +230,19 @@ export async function runHostDigestScan(params: HostDigestScanParams) {
         continue;
       }
       if (unboundTokens.length > 0) {
-        candidateFiles.push(item.filePath);
+        eligibleStats.push(item);
       }
+    }
+    // Lock earliest-created / earliest-modified source file first for 1-to-1 token binding.
+    eligibleStats.sort((a, b) => {
+      const aCreated = a.birthtimeMs && a.birthtimeMs > 0 ? a.birthtimeMs : a.mtimeMs;
+      const bCreated = b.birthtimeMs && b.birthtimeMs > 0 ? b.birthtimeMs : b.mtimeMs;
+      if (aCreated !== bCreated) return aCreated - bCreated;
+      if (a.mtimeMs !== b.mtimeMs) return a.mtimeMs - b.mtimeMs;
+      return a.filePath.localeCompare(b.filePath);
+    });
+    for (const item of eligibleStats) {
+      candidateFiles.push(item.filePath);
     }
   } else if (params.files && params.files.length > 0) {
     // Tracked explicit files still get polled via `state.files`; only include explicit files already in `state.files`.
@@ -198,8 +268,15 @@ export async function runHostDigestScan(params: HostDigestScanParams) {
   }
 
   const pendingBindings: Array<{ token: string; filePath: string }> = [];
+  const claimedBindingTokens = new Set<string>(
+    registry.entries.filter((entry) => Boolean(entry.boundFilePath)).map((entry) => entry.token),
+  );
+  for (const existingEntry of Object.values(state.files)) {
+    claimedBindingTokens.add(existingEntry.matchedToken);
+  }
   const batch = await pollHostWatchBatch({
-    host: params.host,
+    host: hostLabel,
+    hostByFile,
     candidateFiles,
     state,
     registry,
@@ -209,14 +286,23 @@ export async function runHostDigestScan(params: HostDigestScanParams) {
     nowMs,
     onFileProcessed: async (outcome) => {
       if (outcome.action === 'discovered_pending') {
-        pendingBindings.push({ token: outcome.entry.matchedToken, filePath: outcome.filePath });
+        if (!claimedBindingTokens.has(outcome.entry.matchedToken)) {
+          claimedBindingTokens.add(outcome.entry.matchedToken);
+          pendingBindings.push({ token: outcome.entry.matchedToken, filePath: outcome.filePath });
+        }
       } else if (
         (outcome.action === 'pending_ready' || outcome.action === 'confirmed_ready') &&
         unboundTokens.length > 0
       ) {
-        const extraMatches = matchSessionWatchTokens(unboundTokens, outcome.window.deltaChunk, { nowMs });
+        const extraMatches = matchSessionWatchTokens(unboundTokens, outcome.window.deltaChunk, {
+          nowMs,
+          targetFilePath: outcome.filePath,
+        });
         for (const matched of extraMatches) {
-          pendingBindings.push({ token: matched.token, filePath: outcome.filePath });
+          if (!claimedBindingTokens.has(matched.token)) {
+            claimedBindingTokens.add(matched.token);
+            pendingBindings.push({ token: matched.token, filePath: outcome.filePath });
+          }
         }
       }
 
@@ -250,6 +336,7 @@ export async function runHostDigestScan(params: HostDigestScanParams) {
     status: actionableCount === 0 && !hasStateEvents && batch.remainingCount === 0 ? ('noop' as const) : ('ok' as const),
     coldStart: isColdStart,
     directoryScanned,
+    baselineCutoffMs: effectiveCutoffMs ?? coldStartCutoffMs,
     baselineSkippedCount,
     actionableCount,
     remainingCount: batch.remainingCount,

@@ -1,5 +1,10 @@
 import { GetRuntimeStatusInputSchema, GetRuntimeStatusOutputSchema } from '../schemas.ts';
-import { type RegisterDomainToolsContext, registerValidatedTool, resolveClientSource } from './shared.ts';
+import {
+  type RegisterDomainToolsContext,
+  type ToolAuditContext,
+  registerValidatedTool,
+  resolveClientSource,
+} from './shared.ts';
 
 /**
  * Registers runtime status inspection tools.
@@ -23,18 +28,25 @@ export function registerRuntimeTools(ctx: RegisterDomainToolsContext): void {
         openWorldHint: false,
       },
     },
-    async (_args, reqCtx) =>
-      executeTool(async () => {
+    async (_args, reqCtx) => {
+      const clientSource = resolveClientSource(server, reqCtx);
+      const audit: ToolAuditContext = {
+        op: 'get_runtime_status',
+        mode: 'read',
+        clientSource,
+      };
+      return executeTool(async () => {
         const [meta, characters] = await Promise.all([
           facade.readInstanceMeta(),
           facade.chat.listCharacters(),
         ]);
+        audit.summary = { characterCount: characters.length, safeMode };
         return {
           status: 'ready' as const,
           protocol: 'mcp-stdio' as const,
           serverName,
           serverVersion,
-          clientSource: resolveClientSource(server, reqCtx),
+          clientSource,
           storeInstanceId: meta.storeInstanceId,
           authEpoch: meta.authEpoch,
           safeMode,
@@ -48,9 +60,12 @@ export function registerRuntimeTools(ctx: RegisterDomainToolsContext): void {
             'import_character_card',
             'propose_memory',
             'manage_thread',
+            'fetch_pending_digest',
+            'commit_digest_cursor',
           ],
           updatedAt: meta.updatedAt,
         };
-      }),
+      }, undefined, audit);
+    },
   );
 }

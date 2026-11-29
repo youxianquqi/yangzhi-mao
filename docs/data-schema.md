@@ -15,14 +15,24 @@ DATA_DIR/
 ├── characters/<characterId>.json           # 角色档案 + 默认剧情线主档（wx + rename）
 ├── threads/<characterId>/<threadId>.json   # 额外剧情线主档（wx + rename）
 ├── archives/<characterId>/<threadId>/<partitionId>/<shardId>.json  # 不可变历史归档分片
-├── host-digest-cursor.json                  # 独立后台两阶段监听状态、冷启动基线与字节游标（0o600，多任务可用 host-digest-cursor-<host>.json）
+├── host-digest-cursor.json                  # 24h 整理时间戳（lastDigestAt / digestCooldownUntil）、两阶段监听状态与字节游标（0o600）
+├── digest-sources.json                      # 多宿主本地对话目录自动登记表（[{ host, logDir, updatedAt }]，0o600 原子写）
 ├── session-watch-registry.json             # recall_context 签发的 wm_<hex> 凭证与 boundFilePath? 登记表（0o600 原子写）
 ├── memory/
 │   ├── memory.sqlite                       # 记忆权威账本 + 聊天可重建定位/搜索索引（WAL + BEGIN IMMEDIATE）
 │   ├── memory.sqlite-wal
 │   └── memory.sqlite-shm
+├── logs/
+│   ├── db-ops.jsonl                        # 脱敏数据库/MCP 读写元数据日志（0o600，约 2 MiB 轮转；SAFE_MODE=1 不写入）
+│   └── db-ops.jsonl.1                      # 上一份操作日志（若已轮转）
 └── locks/                                  # 跨进程硬链接互斥围栏（membership / thread / auth）
 ```
+
+### 后台整理与诊断文件
+
+- `digest-sources.json` 保存已登记宿主和真实日志路径；`session-watch-registry.json` 保存监听凭证及可选绑定路径。它们不是记忆原话或授权证据。
+- `host-digest-cursor.json` 独立记录 `baseline`、按文件的监听状态/字节游标、`archivedMissing`，以及 `lastDigestAt`、`digestCooldownUntil`。游标提交在独立锁内原子保存，凭证登记/绑定另有自己的文件锁；这些更新不与 SQLite 记忆事务共同提交。
+- 操作日志记录时间、进程、来源、操作类型、耗时、结果和获准保留的计数/标识，不记录聊天正文。它不提供重放或恢复能力。安全模式不追加操作日志、不登记来源、不签发凭证或提交游标。相关文件均为本机数据，见 [GitHub 提交范围](github-submission.md)。
 
 ---
 

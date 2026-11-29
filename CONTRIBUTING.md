@@ -1,6 +1,6 @@
 # 贡献指南
 
-动手前先阅读 [AGENTS.md](AGENTS.md) 与 [项目原则与开发护栏](docs/principles.md)。产品需求与实现思路见 [需求说明](docs/需求.md) 和 [设计说明](docs/设计.md)；模块边界、工具契约与存储约束以 [技术架构](docs/architecture.md)、[Agent API](docs/api-reference.md) 和 [数据层架构](docs/data-schema.md) 为准。
+动手前先阅读 [开发规范入口](docs/dev-agents.md)（路由入口见 [AGENTS.md](AGENTS.md)）与 [项目原则与开发护栏](docs/principles.md)。产品需求与实现思路见 [需求说明](docs/requirements.md) 和 [技术架构](docs/architecture.md)；模块边界、工具契约与存储约束以 [Agent API](docs/api-reference.md) 和 [数据层架构](docs/data-schema.md) 为准。
 
 ## 本地验证
 
@@ -18,7 +18,7 @@ npm test
 npm run test:inproc
 ```
 
-PR 说明中请写明实际运行的命令，以及改动对工具契约、旧存档兼容或授权边界的影响。仅提交合成测试数据，真实 `DATA_DIR`、个人聊天记录、密钥与宿主日志请留在本机。安全问题请按 [安全政策](SECURITY.md) 报告。
+PR 说明中请写明实际运行的命令，以及改动对工具契约、旧存档兼容或授权边界的影响。仅提交合成测试数据；文档、历史材料、工作台和本机配置的具体分界见 [GitHub 提交范围](docs/github-submission.md)。安全问题请按 [安全政策](SECURITY.md) 报告。
 
 ---
 
@@ -37,7 +37,7 @@ PR 说明中请写明实际运行的命令，以及改动对工具契约、旧�
 
 1. **保持 `main` 干净**：不直接在 `main` 上开发或强推，每次新任务前先同步最新的远端 `main`。
 2. **创建语义化分支**：从 `main` 切出新分支，常见前缀：`feat/`（新功能）、`fix/`（修 Bug）、`refactor/`（重构）、`docs/`（文档）。
-3. **小步提交 + 本地校验**：一个提交只做一件完整的事；提交前先在本地跑类型检查、Lint 和测试。
+3. **小步提交 + 本地校验**：一个提交只做一件完整的事；提交前运行本项目的 `npm run check` 与 `npm test`。
 4. **合并前同步远端**：开发期间如果 `main` 有新合并，先在本地同步最新 `origin/main`（`rebase` 或 `merge`）并解决冲突，再推送分支。
 5. **提 PR / MR**：在 GitHub / Gitee / GitLab 上发起合并请求，让 CI 自动跑检查、团队做 Code Review。
 6. **合并并清理**：评审通过后合并进 `main`（如 `Squash and merge` 或 `Merge`），然后删除已合并的远端/本地分支。
@@ -93,5 +93,5 @@ git fetch --prune                          # 清理已删除的远端分支引�
 ### 三、协作避坑要点
 
 - **规范 Commit 前缀**：常用 `feat:`、`fix:`、`refactor:`、`docs:`、`test:`、`chore:`，方便回溯与整理变更。
-- **管好 `.gitignore`**：密钥（`.env`、API Key）、依赖（`node_modules/`）、构建产物（`dist/`）与运行数据（`data/`）绝不提交进仓库。
+- **管好 `.gitignore`**：密钥、依赖、仓库根目录构建产物和真实运行数据不入库。工作台的 `sites/write-memory-workbench/dist/` 是例外：它存放可直接预览的静态源码。
 - **区分 `rebase` 与 `revert`**：个人未合并分支可用 `rebase` 保持线性历史；已合入多人共享分支的提交不要强推改写，撤销一律用 `git revert`。

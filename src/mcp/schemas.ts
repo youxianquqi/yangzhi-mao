@@ -335,6 +335,10 @@ export const RecallContextOutputSchema = z.object({
     .string()
     .optional()
     .describe('Code-issued session watch token for background log matching; never echo into renderedContext or companion replies.'),
+  digestDue: z
+    .boolean()
+    .optional()
+    .describe('Code-computed 24h background digest due flag (also echoed as a silent HTML comment at the end of renderedContext when true); never mention in companion replies.'),
 });
 
 // ----------------------------------------------------------------------------
@@ -616,4 +620,170 @@ export const ManageThreadOutputSchema = z.object({
   invalidatedExperienceIds: z.array(z.string()).optional(),
   preservedIndependentIds: z.array(z.string()).optional(),
   createdAt: z.string().optional(),
+});
+
+// ----------------------------------------------------------------------------
+// 9. fetch_pending_digest
+// ----------------------------------------------------------------------------
+
+export const FetchPendingDigestInputSchema = z
+  .object({
+    mode: z
+      .enum(['scan', 'expandBackward'])
+      .optional()
+      .default('scan')
+      .describe('"scan" polls tracked windows and unbound token matches (max 5 files); "expandBackward" pulls earlier complete lines from windowStartOffset.'),
+    host: z
+      .string()
+      .trim()
+      .min(1)
+      .max(64)
+      .optional()
+      .describe('Optional single host filter (e.g. "codex", "antigravity", "claude-code"). Omit with dirs/files to scan all hosts registered in digest-sources.json.'),
+    dirs: z.array(z.string().trim().min(1).max(1024)).max(16).optional().describe('Host chat log directories to discover new sessions only when unbound tokens exist.'),
+    files: z.array(z.string().trim().min(1).max(1024)).max(32).optional().describe('Explicit log file paths to inspect.'),
+    cursorFileName: z.string().trim().min(1).max(128).optional().describe('Optional cursor filename within DATA_DIR (default host-digest-cursor.json).'),
+    overlapBytes: z.number().int().min(0).max(65536).optional().describe('Overlap context byte size before byteOffset (default 4096).'),
+    maxDeltaBytes: z.number().int().min(1).max(16 * 1024 * 1024).optional().describe('Max delta bytes read per file per scan.'),
+    maxFilesPerRun: z.number().int().min(1).max(20).optional().default(5).describe('Max active files evaluated per scan (default 5).'),
+    filePath: z.string().trim().min(1).max(1024).optional().describe('Required target log filePath when mode is "expandBackward".'),
+    windowStartOffset: z.number().int().min(0).optional().describe('Required current windowStartOffset when mode is "expandBackward".'),
+    lookbackBytes: z.number().int().min(1).max(256 * 1024).optional().describe('Bytes to look back per step (default 8192).'),
+    maxTotalLookbackBytes: z.number().int().min(0).max(1024 * 1024).optional().describe('Total lookback budget cap.'),
+    alreadyLookedBackBytes: z.number().int().min(0).optional().describe('Bytes already pulled in prior expandBackward calls.'),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.mode === 'expandBackward') {
+      if (!val.filePath) {
+        ctx.addIssue({ code: 'custom', path: ['filePath'], message: 'filePath is required when mode is "expandBackward".' });
+      }
+      if (val.windowStartOffset === undefined) {
+        ctx.addIssue({ code: 'custom', path: ['windowStartOffset'], message: 'windowStartOffset is required when mode is "expandBackward".' });
+      }
+    }
+  });
+
+const DigestWindowItemOutputSchema = z.object({
+  action: z.enum([
+    'discovered_pending',
+    'pending_ready',
+    'confirmed_ready',
+    'truncated_reset',
+    'partial_only',
+    'unchanged',
+    'skip_ignored',
+  ]),
+  filePath: z.string(),
+  host: z.string().optional(),
+  characterId: z.string().optional(),
+  threadId: z.string().optional(),
+  partitionId: z.string().optional(),
+  matchedToken: z.string().optional(),
+  byteOffset: z.number().int().optional(),
+  nextOffset: z.number().int().optional(),
+  size: z.number().int().optional(),
+  mtimeMs: z.number().optional(),
+  pendingSnippetHash: z.string().optional(),
+  initialSnippet: z.string().optional(),
+  windowStartOffset: z.number().int().optional(),
+  overlapContext: z.string().optional(),
+  deltaChunk: z.string().optional(),
+  hasTrailingPartialLine: z.boolean().optional(),
+  canExpandLookback: z.boolean().optional(),
+  deltaLineCount: z.number().int().optional(),
+});
+
+export const FetchPendingDigestOutputSchema = z.object({
+  mode: z.enum(['scan', 'expandBackward']),
+  status: z.enum(['noop', 'ok', 'missing', 'truncated']),
+  coldStart: z.boolean().optional(),
+  directoryScanned: z.boolean().optional(),
+  baselineCutoffMs: z.number().optional(),
+  baselineSkippedCount: z.number().int().optional(),
+  actionableCount: z.number().int().optional(),
+  remainingCount: z.number().int().optional(),
+  items: z.array(DigestWindowItemOutputSchema).optional(),
+  removedMissing: z
+    .array(
+      z.object({
+        filePath: z.string(),
+        characterId: z.string(),
+        threadId: z.string(),
+        matchedToken: z.string(),
+      }),
+    )
+    .optional(),
+  errors: z.array(z.object({ filePath: z.string(), message: z.string() })).optional(),
+  filePath: z.string().optional(),
+  previousWindowStartOffset: z.number().int().optional(),
+  newWindowStartOffset: z.number().int().optional(),
+  prependedContext: z.string().optional(),
+  bytesAdded: z.number().int().optional(),
+  reachedStart: z.boolean().optional(),
+  reachedLimit: z.boolean().optional(),
+  fileSize: z.number().int().optional(),
+});
+
+// ----------------------------------------------------------------------------
+// 10. commit_digest_cursor
+// ----------------------------------------------------------------------------
+
+const DigestCursorFileUpdateSchema = z
+  .object({
+    filePath: z.string().trim().min(1).max(1024),
+    decision: z.enum([
+      'pending',
+      'confirm',
+      'advance',
+      'ignore',
+      'reject',
+      'archive_missing',
+      'reset_truncated',
+    ]),
+    nextOffset: z.number().int().min(0).optional(),
+    size: z.number().int().min(0).optional(),
+    mtimeMs: z.number().finite().min(0).optional(),
+    host: z.string().trim().min(1).max(64).optional(),
+    characterId: IdentifierSchema.optional(),
+    threadId: IdentifierSchema.optional(),
+    partitionId: PartitionIdSchema.optional(),
+    expectedToken: z.string().trim().min(1).max(128).optional(),
+    pendingSnippetHash: z.string().max(128).optional(),
+    reason: z.string().trim().max(256).optional(),
+  })
+  .strict();
+
+export const CommitDigestCursorInputSchema = z
+  .object({
+    cursorFileName: z.string().trim().min(1).max(128).optional(),
+    markDigestComplete: z
+      .boolean()
+      .optional()
+      .default(true)
+      .describe('Records lastDigestAt and clears re-entrancy cooldown (default true).'),
+    baseline: z
+      .object({
+        cutoffMs: z.number().finite(),
+        skippedCount: z.number().int().min(0),
+      })
+      .strict()
+      .optional(),
+    updates: z.array(DigestCursorFileUpdateSchema).max(64).optional().default([]),
+  })
+  .strict();
+
+export const CommitDigestCursorOutputSchema = z.object({
+  status: z.literal('ok'),
+  lastDigestAt: z.string().optional(),
+  updatedCount: z.number().int(),
+  archivedMissingCount: z.number().int(),
+  results: z.array(
+    z.object({
+      filePath: z.string(),
+      decision: z.string(),
+      status: z.string(),
+      reason: z.string().optional(),
+    }),
+  ),
 });

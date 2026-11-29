@@ -7,7 +7,9 @@ import {
 } from './atomic-json.ts';
 import {
   archiveMissingWatchEntry,
+  collectClaimedTokenFiles,
   computeSnippetHash,
+  containsDigestSubagentSignature,
   findLatestSessionWatchMatch,
   getWatchEntry,
   normalizeWatchPath,
@@ -396,7 +398,7 @@ export async function expandWindowLookback(
 }
 
 export interface FileTokenScanResult {
-  status: 'missing' | 'ok';
+  status: 'missing' | 'digest_self' | 'ok';
   filePath: string;
   fileSize?: number;
   mtimeMs?: number;
@@ -408,12 +410,17 @@ export interface FileTokenScanResult {
 
 /**
  * Streams a host log file in bounded chunks to locate active registered `wm_<hex>` tokens
- * without loading entire large files into memory at once.
+ * without loading entire large files into memory at once. Permanently skips digest subagent logs.
  */
 export async function scanFileForRegistryTokens(
   filePath: string,
   registry: SessionWatchRegistry | readonly SessionWatchRegistryEntry[],
-  options: { overlapBytes?: number; nowMs?: number; maxAgeMs?: number } = {},
+  options: {
+    overlapBytes?: number;
+    nowMs?: number;
+    maxAgeMs?: number;
+    claimedTokenFiles?: ReadonlyMap<string, string>;
+  } = {},
 ): Promise<FileTokenScanResult> {
   const fh = await openRegularFileOrMissing(filePath);
   if (!fh) {
@@ -453,9 +460,19 @@ export async function scanFileForRegistryTokens(
 
       const decoded = pos + len >= stat.size ? decoder.write(chunk) + decoder.end() : decoder.write(chunk);
       const combined = carryText + decoded;
+      if (containsDigestSubagentSignature(combined)) {
+        return {
+          status: 'digest_self',
+          filePath,
+          fileSize: stat.size,
+          mtimeMs: stat.mtimeMs,
+        };
+      }
       const found = findLatestSessionWatchMatch(registry, combined, {
         nowMs: options.nowMs,
         maxAgeMs: options.maxAgeMs,
+        targetFilePath: filePath,
+        claimedTokenFiles: options.claimedTokenFiles,
       });
       if (found) {
         latestMatch = found;
@@ -498,6 +515,7 @@ export async function scanFileForRegistryTokens(
 
 export type PollWatchedFileResult =
   | { action: 'skip_ignored'; filePath: string; entry: HostWatchEntry }
+  | { action: 'skip_digest_self'; filePath: string }
   | { action: 'removed_missing'; filePath: string; archived: ArchivedMissingWatchEntry }
   | { action: 'missing'; filePath: string }
   | { action: 'unmatched'; filePath: string }
@@ -517,6 +535,7 @@ export interface PollWatchedFileOptions {
   maxDeltaBytes?: number;
   nowMs?: number;
   maxAgeMs?: number;
+  claimedTokenFiles?: ReadonlyMap<string, string>;
 }
 
 /**
@@ -537,9 +556,13 @@ export async function pollWatchedFile(options: PollWatchedFileOptions): Promise<
       overlapBytes: options.overlapBytes,
       nowMs,
       maxAgeMs: options.maxAgeMs,
+      claimedTokenFiles: options.claimedTokenFiles,
     });
     if (scan.status === 'missing') {
       return { action: 'missing', filePath: normalizedPath };
+    }
+    if (scan.status === 'digest_self') {
+      return { action: 'skip_digest_self', filePath: normalizedPath };
     }
     if (!scan.matchedEntry || !scan.alignedEndOffset) {
       return { action: 'unmatched', filePath: normalizedPath };
@@ -613,10 +636,15 @@ export async function pollWatchedFile(options: PollWatchedFileOptions): Promise<
       overlapBytes: options.overlapBytes,
       nowMs,
       maxAgeMs: options.maxAgeMs,
+      claimedTokenFiles: options.claimedTokenFiles,
     });
     if (rescan.status === 'missing') {
       const archived = archiveMissingWatchEntry(options.state, normalizedPath, nowMs)!;
       return { action: 'removed_missing', filePath: normalizedPath, archived };
+    }
+    if (rescan.status === 'digest_self') {
+      delete options.state.files[normalizedPath];
+      return { action: 'skip_digest_self', filePath: normalizedPath };
     }
     const revalidated = Boolean(rescan.matchedEntry && (rescan.alignedEndOffset ?? 0) > 0);
     const resetEntry = resetWatchEntryForTruncation(options.state, normalizedPath, {
@@ -658,6 +686,13 @@ export async function pollWatchedFile(options: PollWatchedFileOptions): Promise<
   }
 
   if (existing.status === 'pending') {
+    if (
+      containsDigestSubagentSignature(window.deltaChunk) ||
+      containsDigestSubagentSignature(window.overlapContext)
+    ) {
+      delete options.state.files[normalizedPath];
+      return { action: 'skip_digest_self', filePath: normalizedPath };
+    }
     return { action: 'pending_ready', filePath: normalizedPath, entry: existing, window };
   }
 
@@ -671,6 +706,7 @@ export interface BatchScanError {
 
 export interface PollHostWatchBatchOptions {
   host: string;
+  hostByFile?: ReadonlyMap<string, string>;
   candidateFiles: readonly string[];
   state: HostWatchState;
   registry: SessionWatchRegistry | readonly SessionWatchRegistryEntry[];
@@ -706,6 +742,8 @@ export async function pollHostWatchBatch(
   const maxFilesPerRun = options.maxFilesPerRun ?? Infinity;
   const results: PollWatchedFileResult[] = [];
   const errors: BatchScanError[] = [];
+  const claimedTokenFiles = collectClaimedTokenFiles(options.registry, options.state);
+
   let activeProcessed = 0;
   let remainingCount = 0;
 
@@ -763,14 +801,20 @@ export async function pollHostWatchBatch(
     try {
       const outcome = await pollWatchedFile({
         filePath,
-        host: existing?.host ?? options.host,
+        host: existing?.host ?? options.hostByFile?.get(filePath) ?? options.host,
         state: options.state,
         registry: options.registry,
         overlapBytes: options.overlapBytes,
         maxDeltaBytes: options.maxDeltaBytes,
         nowMs: options.nowMs,
         maxAgeMs: options.maxAgeMs,
+        claimedTokenFiles,
       });
+      if (outcome.action === 'discovered_pending') {
+        claimedTokenFiles.set(outcome.entry.matchedToken, outcome.filePath);
+      } else if (outcome.action === 'truncated_reset' && outcome.revalidated) {
+        claimedTokenFiles.set(outcome.entry.matchedToken, outcome.filePath);
+      }
       results.push(outcome);
       await options.onFileProcessed?.(outcome);
     } catch (cause) {

@@ -13,8 +13,10 @@ import {
 import {
   createCharacterFenced,
   type RegisterDomainToolsContext,
+  type ToolAuditContext,
   registerValidatedTool,
   requireWriteAuthorization,
+  resolveClientSource,
   toCharacterSummary,
   toThreadSummary,
 } from './shared.ts';
@@ -41,14 +43,21 @@ export function registerCharacterTools(ctx: RegisterDomainToolsContext): void {
         openWorldHint: false,
       },
     },
-    async () =>
-      executeTool(async () => {
+    async (_args, reqCtx) => {
+      const audit: ToolAuditContext = {
+        op: 'list_characters',
+        mode: 'read',
+        clientSource: resolveClientSource(server, reqCtx),
+      };
+      return executeTool(async () => {
         const characters = await facade.chat.listCharacters();
         characters.sort((a, b) => a.characterId.localeCompare(b.characterId));
+        audit.summary = { characterCount: characters.length };
         return {
           characters: characters.map(toCharacterSummary),
         };
-      }),
+      }, undefined, audit);
+    },
   );
 
   registerValidatedTool(
@@ -67,9 +76,15 @@ export function registerCharacterTools(ctx: RegisterDomainToolsContext): void {
         openWorldHint: false,
       },
     },
-    async (args) =>
-      executeTool(async () => {
-        const charId = args.characterId.toLowerCase();
+    async (args, reqCtx) => {
+      const charId = args.characterId.toLowerCase();
+      const audit: ToolAuditContext = {
+        op: 'get_character',
+        mode: 'read',
+        clientSource: resolveClientSource(server, reqCtx),
+        characterId: charId,
+      };
+      return executeTool(async () => {
         const character = await facade.chat.getCharacter(charId);
         if (!character) {
           throw new McpToolError('CHARACTER_NOT_FOUND', 'Character not found.', {
@@ -79,11 +94,13 @@ export function registerCharacterTools(ctx: RegisterDomainToolsContext): void {
         const threads =
           args.includeThreads === false ? [] : await facade.chat.listThreads(charId);
         threads.sort((a, b) => a.id.localeCompare(b.id));
+        audit.summary = { threadCount: threads.length };
         return {
           character: toCharacterSummary(character),
           threads: threads.map(toThreadSummary),
         };
-      }),
+      }, undefined, audit);
+    },
   );
 
   registerValidatedTool(
@@ -102,8 +119,14 @@ export function registerCharacterTools(ctx: RegisterDomainToolsContext): void {
         openWorldHint: false,
       },
     },
-    async (args, reqCtx) =>
-      executeTool(async (signal) => {
+    async (args, reqCtx) => {
+      const audit: ToolAuditContext = {
+        op: 'create_character',
+        mode: 'write',
+        clientSource: resolveClientSource(server, reqCtx),
+        ...(args.characterId ? { characterId: args.characterId.toLowerCase() } : {}),
+      };
+      return executeTool(async (signal) => {
         requireWriteAuthorization(safeMode);
         const created = await createCharacterFenced(facade, {
           characterId: args.characterId,
@@ -114,8 +137,11 @@ export function registerCharacterTools(ctx: RegisterDomainToolsContext): void {
           activePartitionId: args.activePartitionId,
           signal,
         });
+        audit.characterId = created.characterId;
+        audit.summary = { created: true };
         return toCharacterSummary(created);
-      }, reqCtx.mcpReq.signal),
+      }, reqCtx.mcpReq.signal, audit);
+    },
   );
 
   registerValidatedTool(
@@ -134,8 +160,14 @@ export function registerCharacterTools(ctx: RegisterDomainToolsContext): void {
         openWorldHint: false,
       },
     },
-    async (args, reqCtx) =>
-      executeTool(async (signal) => {
+    async (args, reqCtx) => {
+      const audit: ToolAuditContext = {
+        op: 'import_card',
+        mode: 'write',
+        clientSource: resolveClientSource(server, reqCtx),
+        ...(args.characterId ? { characterId: args.characterId.toLowerCase() } : {}),
+      };
+      return executeTool(async (signal) => {
         requireWriteAuthorization(safeMode);
         const parsed = parseCharacterCardFromBase64(args.dataBase64, args.format);
         const created = await createCharacterFenced(facade, {
@@ -147,6 +179,12 @@ export function registerCharacterTools(ctx: RegisterDomainToolsContext): void {
           activePartitionId: args.activePartitionId,
           signal,
         });
+        audit.characterId = created.characterId;
+        audit.summary = {
+          imported: true,
+          sourceFormat: parsed.sourceFormat,
+          cardSpec: parsed.cardSpec,
+        };
 
         return {
           imported: true as const,
@@ -154,6 +192,7 @@ export function registerCharacterTools(ctx: RegisterDomainToolsContext): void {
           cardSpec: parsed.cardSpec,
           character: toCharacterSummary(created),
         };
-      }, reqCtx.mcpReq.signal),
+      }, reqCtx.mcpReq.signal, audit);
+    },
   );
 }

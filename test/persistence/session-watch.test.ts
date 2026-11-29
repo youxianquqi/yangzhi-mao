@@ -12,6 +12,8 @@ import {
 } from '../../src/persistence/host-digest-window.ts';
 import {
   advanceWatchCursor,
+  bindSessionWatchTokens,
+  commitDigestCursorBatch,
   confirmPendingWatch,
   createEmptyHostWatchState,
   getHostDigestCursorPath,
@@ -818,4 +820,160 @@ test('cold-start 24h baseline persists immediately, caps batch at 5 files, suppo
   });
   assert.equal(run3.directoryScanned, false);
   assert.equal(run3.status, 'noop');
+});
+
+test('digest subagent logs inheriting the same sessionMatchToken are permanently excluded from watching', async (t) => {
+  const root = await withTempDirectory(t);
+  const dataDir = join(root, 'data');
+  const logsDir = join(root, 'logs');
+  await mkdir(logsDir, { recursive: true });
+  const { utimes } = await import('node:fs/promises');
+
+  const now = Date.UTC(2026, 10, 29, 15, 5, 0);
+  const tok = await issueSessionWatchToken({
+    dataDir,
+    characterId: 'lingdang',
+    threadId: 'lingdang',
+    partitionId: 'default',
+    safeMode: false,
+    nowMs: now - 30_000,
+  });
+
+  const mainSession = join(logsDir, 'main-session.jsonl');
+  const subagentFetch = join(logsDir, 'subagent-fetch.jsonl');
+  const subagentCommit = join(logsDir, 'subagent-commit.jsonl');
+  const subagentSkill = join(logsDir, 'subagent-skill.jsonl');
+
+  await writeFile(
+    mainSession,
+    jsonlLine({ sessionMatchToken: tok.token }) + jsonlLine({ role: 'user', text: '今天给铃铛买了个新玩具' }),
+    'utf8',
+  );
+  await utimes(mainSession, new Date(now - 20_000), new Date(now - 20_000));
+
+  // Subagent logs created AFTER main session, inheriting the exact same token alongside digest markers
+  await writeFile(
+    subagentFetch,
+    jsonlLine({ role: 'tool', name: 'fetch_pending_digest', result: { matchedToken: tok.token } }),
+    'utf8',
+  );
+  await utimes(subagentFetch, new Date(now - 5_000), new Date(now - 5_000));
+
+  await writeFile(
+    subagentCommit,
+    jsonlLine({ role: 'tool', name: 'commit_digest_cursor', args: { expectedToken: tok.token } }),
+    'utf8',
+  );
+  await utimes(subagentCommit, new Date(now - 3_000), new Date(now - 3_000));
+
+  await writeFile(
+    subagentSkill,
+    jsonlLine({ role: 'system', text: '遵循 write-memory-digest 技能' }) + jsonlLine({ token: tok.token }),
+    'utf8',
+  );
+  await utimes(subagentSkill, new Date(now - 1_000), new Date(now - 1_000));
+
+  const scan = await runHostDigestScan({
+    dataDir,
+    host: 'codex',
+    dirs: [logsDir],
+    nowMs: now,
+    safeMode: false,
+  });
+
+  const discovered = scan.results.filter((r) => r.action === 'discovered_pending');
+  assert.equal(discovered.length, 1);
+  assert.equal(discovered[0]?.filePath, mainSession);
+  for (const subPath of [subagentFetch, subagentCommit, subagentSkill]) {
+    assert.equal(scan.results.find((r) => r.filePath === subPath)?.action, 'skip_digest_self');
+  }
+
+  const persisted = await readHostWatchState(dataDir, now);
+  assert.deepEqual(Object.keys(persisted.files), [mainSession]);
+  const registry = await readSessionWatchRegistry(dataDir, { nowMs: now });
+  assert.equal(registry.entries[0]?.boundFilePath, mainSession);
+});
+
+test('single sessionMatchToken enforces strict 1-to-1 binding and never binds a second ordinary file', async (t) => {
+  const root = await withTempDirectory(t);
+  const dataDir = join(root, 'data');
+  const logsDir = join(root, 'logs');
+  await mkdir(logsDir, { recursive: true });
+  const { utimes } = await import('node:fs/promises');
+
+  const now = Date.UTC(2026, 10, 29, 15, 10, 0);
+  const tok = await issueSessionWatchToken({
+    dataDir,
+    characterId: 'cat',
+    threadId: 'cat',
+    partitionId: 'default',
+    safeMode: false,
+    nowMs: now - 30_000,
+  });
+
+  const earlierFile = join(logsDir, 'earlier-main.jsonl');
+  const duplicateLaterFile = join(logsDir, 'later-copy.jsonl');
+
+  await writeFile(
+    earlierFile,
+    jsonlLine({ sessionMatchToken: tok.token }) + jsonlLine({ role: 'user', text: '最早的源会话内容' }),
+    'utf8',
+  );
+  await utimes(earlierFile, new Date(now - 20_000), new Date(now - 20_000));
+
+  // Second ordinary file contains the same token with a newer timestamp and NO digest markers
+  await writeFile(
+    duplicateLaterFile,
+    jsonlLine({ sessionMatchToken: tok.token }) + jsonlLine({ role: 'user', text: '另一个普通文件也出现了同令牌' }),
+    'utf8',
+  );
+  await utimes(duplicateLaterFile, new Date(now - 5_000), new Date(now - 5_000));
+
+  const scan1 = await runHostDigestScan({
+    dataDir,
+    host: 'codex',
+    dirs: [logsDir],
+    nowMs: now,
+    safeMode: false,
+  });
+
+  const discovered = scan1.results.filter((r) => r.action === 'discovered_pending');
+  assert.equal(discovered.length, 1);
+  assert.equal(discovered[0]?.filePath, earlierFile);
+  assert.equal(scan1.results.find((r) => r.filePath === duplicateLaterFile)?.action, 'unmatched');
+
+  const registryAfterScan = await readSessionWatchRegistry(dataDir, { nowMs: now });
+  assert.equal(registryAfterScan.entries[0]?.boundFilePath, earlierFile);
+
+  // Attempting to rebind the same token to duplicateLaterFile is ignored
+  const reboundCount = await bindSessionWatchTokens(
+    dataDir,
+    [{ token: tok.token, filePath: duplicateLaterFile }],
+    { safeMode: false, nowMs: now },
+  );
+  assert.equal(reboundCount, 0);
+  const registryAfterRebindAttempt = await readSessionWatchRegistry(dataDir, { nowMs: now });
+  assert.equal(registryAfterRebindAttempt.entries[0]?.boundFilePath, earlierFile);
+
+  // Attempting to register duplicateLaterFile via commitDigestCursorBatch is rejected as token_already_bound
+  const commitDup = await commitDigestCursorBatch({
+    dataDir,
+    nowMs: now,
+    safeMode: false,
+    updates: [
+      {
+        filePath: duplicateLaterFile,
+        decision: 'pending',
+        host: 'codex',
+        characterId: 'cat',
+        threadId: 'cat',
+        expectedToken: tok.token,
+      },
+    ],
+  });
+  assert.equal(commitDup.results[0]?.status, 'rejected');
+  assert.equal(commitDup.results[0]?.reason, 'token_already_bound');
+
+  const persisted = await readHostWatchState(dataDir, now);
+  assert.deepEqual(Object.keys(persisted.files), [earlierFile]);
 });

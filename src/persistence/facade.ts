@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { createConsistencyCoordinator } from './coordinator.ts';
 import { assertRegularOrMissing } from './atomic-json.ts';
+import { appendDbOpLog } from './db-op-log.ts';
 import { runIdleMaintenanceSlice } from './idle-maintenance.ts';
 import { createIndexSyncService, parseBranchId } from './index-sync.ts';
 import { createJsonChatStore } from './json-chat-store.ts';
@@ -47,24 +48,57 @@ export function createPersistenceFacade(options: CreatePersistenceFacadeOptions)
     cursor: IdleMaintenanceCursor = { chat: 0, substring: 0, experience: 0 },
   ): Promise<IdleMaintenanceResult> {
     if (options.safeMode || process.env.SAFE_MODE === '1') return { status: 'safe_mode' };
-    if (closing) throw persistenceError('DATABASE_CLOSED', 'SQLite ledger store has been closed.');
-    if (idleWork) return { status: 'busy' };
-    const { characterId, threadId } = parseBranchId(branchId);
-    if (!Object.values(cursor).every((value) => value === null || (Number.isSafeInteger(value) && value >= 0))) {
-      throw persistenceError('INVALID_INPUT', 'Invalid idle maintenance cursor.');
-    }
-    idleWork = (async () => {
-      if (!(await assertRegularOrMissing(ledgerStore.dbPath))) return { status: 'uninitialized' };
-      const { storeInstanceId } = await chatStore.readInstanceMeta();
-      return runIdleMaintenanceSlice({
-        dbPath: ledgerStore.dbPath, dataDir, characterId, threadId, branchId, storeInstanceId, cursor,
-        before: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
-      });
-    })();
+    const startedAt = performance.now();
+    let parsedCharacterId: string | undefined;
+    let ok = false;
+    let summary: Record<string, string | number | boolean> | undefined;
+    let errorCode: string | undefined;
     try {
-      return await idleWork;
+      if (closing) throw persistenceError('DATABASE_CLOSED', 'SQLite ledger store has been closed.');
+      if (idleWork) {
+        summary = { status: 'busy' };
+        return { status: 'busy' };
+      }
+      const { characterId, threadId } = parseBranchId(branchId);
+      parsedCharacterId = characterId;
+      if (!Object.values(cursor).every((value) => value === null || (Number.isSafeInteger(value) && value >= 0))) {
+        throw persistenceError('INVALID_INPUT', 'Invalid idle maintenance cursor.');
+      }
+      idleWork = (async () => {
+        if (!(await assertRegularOrMissing(ledgerStore.dbPath))) return { status: 'uninitialized' };
+        const { storeInstanceId } = await chatStore.readInstanceMeta();
+        return runIdleMaintenanceSlice({
+          dbPath: ledgerStore.dbPath, dataDir, characterId, threadId, branchId, storeInstanceId, cursor,
+          before: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000).toISOString(),
+        });
+      })();
+      const result = await idleWork;
+      ok = result.status === 'ok';
+      summary = {
+        status: result.status,
+        ...(result.status === 'ok' ? { checkpoint: result.checkpoint, removed: result.removed } : {}),
+      };
+      return result;
+    } catch (error) {
+      errorCode = error instanceof PersistenceError ? error.code : 'STORAGE_ERROR';
+      throw error;
     } finally {
       idleWork = undefined;
+      if (!closing) {
+        await appendDbOpLog({
+          dataDir,
+          safeMode: options.safeMode,
+          clientSource: 'persistence:facade',
+          op: 'maintain_idle',
+          mode: 'write',
+          characterId: parsedCharacterId,
+          branchId,
+          durationMs: performance.now() - startedAt,
+          ok,
+          ...(summary ? { summary } : {}),
+          ...(errorCode ? { errorCode } : {}),
+        });
+      }
     }
   }
 

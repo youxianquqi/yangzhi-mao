@@ -2,3 +2,19 @@ node_modules/
 data/
 *.log
 /dist/
+
+# 工作站配置与仅本机保留的资料
+.env
+.env.*
+!.env.example
+/.mcp.json
+/.agents/mcp_config.json
+/docs/local/
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+digest-sources.json
+host-digest-cursor.json
+session-watch-registry.json
+db-ops.jsonl
+db-ops.jsonl.1

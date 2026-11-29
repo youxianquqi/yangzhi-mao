@@ -12,7 +12,7 @@ description: 《养只猫》PR 与提交前自检清单：核验锁序、read_bo
    - 是否存在持锁重入风险，或绕过 `facade.chat` / `memoryCore` 直接读写 JSON / SQLite？
 2. **`read_both()` 纯只读、视点与存活判定边界**
    - 新增或修改的只读召回/查询逻辑是否全部落在 `facade.coordinator.readBoth()` 回调内读取 `ctx.snapshot.db`？
-   - 只读路径是否保持零写入（不污染账本、索引或激活度），默认使用 `subject: "cat"`（后台查证显式 `"user"`），且与 `index.searchVisible` 共用宿主消息存活判定（对账前不命中已退役聊天经历）？
+   - 只读投影是否不写账本、索引或激活度（MCP 包装层的监听凭证、到期冷却和操作日志不进入投影，且安全模式下禁止写入），默认使用 `subject: "cat"`（后台查证显式 `"user"`），且与 `index.searchVisible` 共用宿主消息存活判定（对账前不命中已退役聊天经历）？
 3. **召回分级与极限一致性**
    - `src/memory/recall.ts` / `recall-select.ts` / `recall-render.ts` 是否保持 L0（`name` > `roleCore` > `boundary` > `active commitment`）→ L1（默认 25 条）→ L2（`l2Topics` 不泄密）→ L3（开放查史最高 `sufficient_approx`）及极限小预算回退清空结构化字段的一致性？
 4. **AI 提议 + 确定性验证与错误格式**

@@ -10,6 +10,7 @@ import {
 import { createMemoryCore } from '../memory/core.ts';
 import type { MemoryCore } from '../memory/types.ts';
 import { createPersistenceFacade } from '../persistence/facade.ts';
+import { registerDigestSource } from '../persistence/session-watch.ts';
 import type { PersistenceFacade } from '../persistence/types.ts';
 import { sanitizeDiagnosticText } from './errors.ts';
 import { createInFlightTracker, registerWriteTools, type InFlightTracker } from './tools.ts';
@@ -27,6 +28,7 @@ export interface CreateWriteMcpServerOptions {
   shutdownSignal?: AbortSignal;
   serverName?: string;
   serverVersion?: string;
+  ensureDigestSourcesReady?: () => Promise<void>;
 }
 
 export interface StartStdioMcpServerOptions {
@@ -39,6 +41,8 @@ export interface StartStdioMcpServerOptions {
   safeMode?: boolean;
   drainTimeoutMs?: number;
   registerSignals?: boolean;
+  hostName?: string;
+  hostLogDir?: string;
 }
 
 export interface RunningStdioMcpServer {
@@ -72,6 +76,7 @@ export function createWriteMcpServer(options: CreateWriteMcpServerOptions): McpS
     dataDir: options.dataDir ?? options.facade.dataDir,
     tracker: options.tracker,
     shutdownSignal: options.shutdownSignal,
+    ensureDigestSourcesReady: options.ensureDigestSourcesReady,
   });
 
   return server;
@@ -155,7 +160,7 @@ class DrainingStdioTransport extends StdioServerTransport {
 export function startStdioMcpServer(
   options: StartStdioMcpServerOptions = {},
 ): RunningStdioMcpServer {
-  const dataDir = resolveDataDirFromEnvOrArgs(options.dataDir);
+  const dataDir = options.facade?.dataDir ?? resolveDataDirFromEnvOrArgs(options.dataDir);
   const ownsFacade = options.facade === undefined;
   const safeMode = options.safeMode ?? process.env.SAFE_MODE === '1';
   const facade = options.facade ?? createPersistenceFacade({ dataDir, safeMode });
@@ -177,6 +182,24 @@ export function startStdioMcpServer(
       // Never throw from diagnostic stderr logging.
     }
   }
+
+  const hostName = (options.hostName ?? process.env.HOST_NAME)?.trim();
+  const hostLogDir = (options.hostLogDir ?? process.env.HOST_LOG_DIR)?.trim();
+  const digestRegistrationPromise =
+    !safeMode && hostName && hostLogDir
+      ? registerDigestSource({
+          dataDir,
+          host: hostName,
+          logDir: hostLogDir,
+          safeMode,
+          signal: shutdownController.signal,
+        }).then(
+          () => undefined,
+          () => {
+            logDiagnostic('warn', 'Failed to register digest source from environment.');
+          },
+        )
+      : undefined;
 
   let shutdownPromise: Promise<void> | null = null;
   let inputEndTimer: ReturnType<typeof setTimeout> | undefined;
@@ -203,9 +226,13 @@ export function startStdioMcpServer(
       createWriteMcpServer({
         facade,
         memoryCore,
+        dataDir,
         tracker,
         safeMode,
         shutdownSignal: shutdownController.signal,
+        ensureDigestSourcesReady: digestRegistrationPromise
+          ? () => digestRegistrationPromise
+          : undefined,
       }),
     {
       legacy: 'serve',
@@ -264,6 +291,10 @@ export function startStdioMcpServer(
         logDiagnostic('warn', 'Error closing stdio handle.');
       } finally {
         input.destroy();
+      }
+
+      if (digestRegistrationPromise) {
+        await digestRegistrationPromise;
       }
 
       if (ownsFacade) {

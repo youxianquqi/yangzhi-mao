@@ -1,5 +1,9 @@
 import type { ProposeRejectionCode } from '../../memory/types.ts';
-import { issueSessionWatchToken } from '../../persistence/session-watch.ts';
+import { formatBranchId } from '../../persistence/facade.ts';
+import {
+  evaluateAndClaimDigestDue,
+  issueSessionWatchToken,
+} from '../../persistence/session-watch.ts';
 import { McpToolError } from '../errors.ts';
 import {
   ProposeMemoryInputSchema,
@@ -9,11 +13,15 @@ import {
 } from '../schemas.ts';
 import {
   type RegisterDomainToolsContext,
+  type ToolAuditContext,
   registerValidatedTool,
   requireWriteAuthorization,
   resolveClientSource,
   resolveThreadScope,
 } from './shared.ts';
+
+const DIGEST_DUE_RENDERED_MARKER =
+  '\n\n<!-- write:internal digestDue=true; silent; spawn-digest-subagent -->';
 
 function proposalErrorField(code: ProposeRejectionCode, reason: string, index?: number): string {
   const proposal = index === undefined ? 'proposals' : `proposals.${index}`;
@@ -80,8 +88,15 @@ export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
         openWorldHint: false,
       },
     },
-    async (args, reqCtx) =>
-      executeTool(async (signal) => {
+    async (args, reqCtx) => {
+      const isHistory = args.query.trim().length > 0;
+      const audit: ToolAuditContext = {
+        op: isHistory ? 'recall_history' : 'recall_snapshot',
+        mode: 'read',
+        clientSource: resolveClientSource(server, reqCtx),
+        characterId: args.characterId.toLowerCase(),
+      };
+      return executeTool(async (signal) => {
         const authorizedMeta = await facade.readInstanceMeta();
         const scope = await resolveThreadScope(
           facade,
@@ -89,6 +104,8 @@ export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
           args.threadId,
           args.partitionId,
         );
+        audit.characterId = scope.characterId;
+        audit.branchId = formatBranchId(scope.characterId, scope.partitionId, scope.threadId);
         signal?.throwIfAborted();
         const recalled = await memoryCore.recall({
           characterId: scope.characterId,
@@ -116,22 +133,55 @@ export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
         ) {
           throw new McpToolError('AUTH_REVOKED', 'Recall authorization changed before delivery.');
         }
+        audit.summary = isHistory
+          ? {
+              status: recalled.status,
+              sufficiency: recalled.sufficiency,
+              evidenceCount: recalled.evidence.length,
+              chatHitCount: recalled.chatHits.length,
+              userCardFactCount: recalled.userCardFacts.length,
+            }
+          : {
+              status: recalled.status,
+              sufficiency: recalled.sufficiency,
+              evidenceCount: recalled.evidence.length,
+              l2TopicCount: recalled.l2Topics?.length ?? 0,
+              userCardFactCount: recalled.userCardFacts.length,
+              recentMessageCount: recalled.recentMessages.length,
+              missingRequiredCount: recalled.missingRequiredMemoryIds?.length ?? 0,
+            };
         if (!safeMode && recalled.status === 'verified' && resolvedDataDir) {
-          const watchEntry = await issueSessionWatchToken({
-            dataDir: resolvedDataDir,
-            characterId: scope.characterId,
-            threadId: scope.threadId,
-            partitionId: scope.partitionId,
-            safeMode,
-            signal,
-          });
+          const [watchEntry, digestDue] = await Promise.all([
+            issueSessionWatchToken({
+              dataDir: resolvedDataDir,
+              characterId: scope.characterId,
+              threadId: scope.threadId,
+              partitionId: scope.partitionId,
+              safeMode,
+              signal,
+            }),
+            evaluateAndClaimDigestDue({
+              dataDir: resolvedDataDir,
+              safeMode,
+              signal,
+            }),
+          ]);
+          audit.summary.digestDue = digestDue;
           return {
             ...(recalled as unknown as Record<string, unknown>),
+            ...(digestDue
+              ? { renderedContext: `${recalled.renderedContext}${DIGEST_DUE_RENDERED_MARKER}` }
+              : {}),
             sessionMatchToken: watchEntry.token,
+            digestDue,
           };
         }
-        return recalled as unknown as Record<string, unknown>;
-      }, reqCtx.mcpReq.signal),
+        return {
+          ...(recalled as unknown as Record<string, unknown>),
+          digestDue: false,
+        };
+      }, reqCtx.mcpReq.signal, audit);
+    },
   );
 
   registerValidatedTool(
@@ -150,11 +200,19 @@ export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
         openWorldHint: false,
       },
     },
-    async (args, reqCtx) =>
-      executeTool(async (signal) => {
+    async (args, reqCtx) => {
+      const clientSource = resolveClientSource(server, reqCtx);
+      const audit: ToolAuditContext = {
+        op: 'propose_memory',
+        mode: 'write',
+        clientSource,
+        characterId: args.characterId.toLowerCase(),
+      };
+      return executeTool(async (signal) => {
         requireWriteAuthorization(safeMode);
-        const clientSource = resolveClientSource(server, reqCtx);
         const scope = await resolveThreadScope(facade, args.characterId, args.threadId, args.partitionId);
+        audit.characterId = scope.characterId;
+        audit.branchId = formatBranchId(scope.characterId, scope.partitionId, scope.threadId);
         signal?.throwIfAborted();
         // Memory Core orders all lineage locks before taking the authorization lock.
         const result = await memoryCore.propose({
@@ -185,6 +243,7 @@ export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
         });
 
         if (!result.accepted) {
+          audit.summary = { accepted: false };
           throw new McpToolError(result.code, result.reason, {
             retryable: result.code === 'VERSION_CONFLICT',
             field: proposalErrorField(result.code, result.reason, result.proposalIndex),
@@ -192,6 +251,14 @@ export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
             proposalIndex: result.proposalIndex,
           });
         }
+
+        audit.branchId = result.branchId;
+        audit.summary = {
+          accepted: true,
+          replay: result.replay,
+          experienceCount: result.experienceIds.length,
+          ...(result.capacityStatus ? { capacityStatus: result.capacityStatus } : {}),
+        };
 
         return {
           accepted: true as const,
@@ -206,6 +273,7 @@ export function registerMemoryTools(ctx: RegisterDomainToolsContext): void {
           ...(result.capacityK === undefined ? {} : { capacityK: result.capacityK }),
           ...(result.capacityStatus === undefined ? {} : { capacityStatus: result.capacityStatus }),
         };
-      }, reqCtx.mcpReq.signal),
+      }, reqCtx.mcpReq.signal, audit);
+    },
   );
 }
