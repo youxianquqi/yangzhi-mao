@@ -1,6 +1,6 @@
 # 🐈 养只猫（Raise a Cat）【项目目前不可用，测试中不保证稳定】
 
-![养只猫项目头像](assets/project-avatar.webp)
+![养只猫项目头像](assets/project-avatar-small.svg)
 
 《养只猫》 是一套轻量级本地优先、经历驱动的 AI 角色陪伴与长期记忆服务。它通过标准 stdio MCP 协议直接接入你正在使用的 AI Agent 工具Harness里面使用（如 Codex、Deepseek Harness、Antigravity 等），无需重复购买 API——直接复用现有 AI 订阅，并让不同 AI 共享同一份本地记忆。
 
